@@ -218,6 +218,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v3/tier/clear"),
         admin_route(Method::PUT, "/v3/backup/lifecycle"),
         admin_route(Method::GET, "/v3/backup/status"),
+        admin_route(Method::GET, "/v3/backup/config"),
+        admin_route(Method::GET, "/v3/backup/objects"),
         admin_route(Method::POST, "/v3/backup/reconcile"),
         admin_route(Method::POST, "/v3/backup/pause"),
         admin_route(Method::POST, "/v3/backup/resume"),
@@ -1389,6 +1391,8 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::POST, &admin_path("/v3/tier/clear"));
     assert_route(&router, Method::PUT, &admin_path("/v3/backup/lifecycle"));
     assert_route(&router, Method::GET, &admin_path("/v3/backup/status"));
+    assert_route(&router, Method::GET, &admin_path("/v3/backup/config"));
+    assert_route(&router, Method::GET, &admin_path("/v3/backup/objects"));
     assert_route(&router, Method::POST, &admin_path("/v3/backup/reconcile"));
     assert_route(&router, Method::POST, &admin_path("/v3/backup/pause"));
     assert_route(&router, Method::POST, &admin_path("/v3/backup/resume"));

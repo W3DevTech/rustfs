@@ -70,6 +70,24 @@ impl ControlError {
 
 #[cfg(feature = "gdrive")]
 impl ControlError {
+    /// The bucket of an objects listing does not exist.
+    fn no_such_bucket() -> Self {
+        Self {
+            code: "NoSuchBucket",
+            status: StatusCode::NOT_FOUND,
+            message: "The specified bucket does not exist".to_string(),
+        }
+    }
+
+    /// The objects listing failed; the store's message is not forwarded.
+    fn listing_failed() -> Self {
+        Self {
+            code: "InternalError",
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "could not list the objects of the bucket".to_string(),
+        }
+    }
+
     /// The request body is not a valid restore request.
     fn invalid_restore(message: String) -> Self {
         Self {
@@ -143,6 +161,26 @@ pub(crate) async fn restore_status() -> Result<Value, ControlError> {
     imp::restore_status().await
 }
 
+/// A validated `GET /v3/backup/objects` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObjectsQuery {
+    pub bucket: String,
+    pub prefix: String,
+    pub marker: Option<String>,
+    pub max_keys: u16,
+}
+
+/// The configuration this node's backup runs with, as a JSON document without the `tiers` list and without
+/// any secret.
+pub(crate) async fn config_document() -> Value {
+    imp::config_document().await
+}
+
+/// One page of per-object storage locations for the latest version of each key.
+pub(crate) async fn objects_document(query: &ObjectsQuery) -> Result<Value, ControlError> {
+    imp::objects_document(query).await
+}
+
 #[cfg(feature = "gdrive")]
 pub(crate) fn register_metrics() {
     use rustfs_obs::metrics::{BackupGdriveStats, register_backup_gdrive_metrics_source};
@@ -165,7 +203,7 @@ pub(crate) fn register_metrics() {
 
 #[cfg(feature = "gdrive")]
 mod imp {
-    use super::{BackupControl, ControlError};
+    use super::{BackupControl, ControlError, ObjectsQuery};
     use serde_json::{Value, json};
 
     pub(super) fn status() -> Value {
@@ -218,6 +256,27 @@ mod imp {
         let service = rustfs_backup::installed_service().ok_or_else(ControlError::not_running)?;
         Ok(serde_json::to_value(service.restore_status().await).unwrap_or_else(|_| json!({ "state": "unknown" })))
     }
+
+    pub(super) async fn config_document() -> Value {
+        let deployment_id = rustfs_backup::EcStoreBackend::deployment_id().unwrap_or_default();
+        let stored = rustfs_config::server_config::get_global_server_config()
+            .and_then(|config| config.get_value(rustfs_config::BACKUP_GDRIVE_SUB_SYS, rustfs_config::DEFAULT_DELIMITER));
+        let view = rustfs_backup::effective_config_view(&deployment_id, stored.as_ref()).await;
+        serde_json::to_value(view).unwrap_or_else(|_| json!({ "enabled": false, "running": false }))
+    }
+
+    pub(super) async fn objects_document(query: &ObjectsQuery) -> Result<Value, ControlError> {
+        use rustfs_backup::InventoryError;
+        let store = crate::runtime_sources::current_object_store_handle().ok_or_else(ControlError::listing_failed)?;
+        let page = rustfs_backup::EcStoreBackend::new(store)
+            .inventory_page(&query.bucket, &query.prefix, query.marker.as_deref(), query.max_keys)
+            .await
+            .map_err(|err| match err {
+                InventoryError::NoSuchBucket => ControlError::no_such_bucket(),
+                InventoryError::Failed => ControlError::listing_failed(),
+            })?;
+        serde_json::to_value(page.document(&query.bucket, &query.prefix)).map_err(|_| ControlError::listing_failed())
+    }
 }
 
 #[cfg(not(feature = "gdrive"))]
@@ -244,6 +303,39 @@ mod imp {
     pub(super) async fn restore_status() -> Result<Value, ControlError> {
         Err(ControlError::not_running())
     }
+
+    /// The configuration of a build without Drive backup: nothing enabled, the documented defaults elsewhere.
+    pub(super) async fn config_document() -> Value {
+        use rustfs_config::{
+            DEFAULT_BACKUP_GDRIVE_BUCKETS, DEFAULT_BACKUP_GDRIVE_DELETE_RETENTION_DAYS, DEFAULT_BACKUP_GDRIVE_GC_INTERVAL_SECS,
+            DEFAULT_BACKUP_GDRIVE_MAX_DAILY_UPLOAD_BYTES, DEFAULT_BACKUP_GDRIVE_QPS,
+            DEFAULT_BACKUP_GDRIVE_RECONCILE_INTERVAL_SECS, DEFAULT_BACKUP_GDRIVE_WORKERS,
+        };
+        json!({
+            "enabled": false,
+            "running": false,
+            "credentials_configured": false,
+            "service_account_email": "",
+            "project_id": "",
+            "shared_drive_id": "",
+            "root_folder_id": "",
+            "deployment_folder": "",
+            "drive_url": "",
+            "buckets": [DEFAULT_BACKUP_GDRIVE_BUCKETS],
+            "reconcile_interval_secs": DEFAULT_BACKUP_GDRIVE_RECONCILE_INTERVAL_SECS,
+            "gc_interval_secs": DEFAULT_BACKUP_GDRIVE_GC_INTERVAL_SECS,
+            "delete_retention_days": DEFAULT_BACKUP_GDRIVE_DELETE_RETENTION_DAYS,
+            "max_daily_upload_bytes": DEFAULT_BACKUP_GDRIVE_MAX_DAILY_UPLOAD_BYTES,
+            "workers": DEFAULT_BACKUP_GDRIVE_WORKERS,
+            "qps": DEFAULT_BACKUP_GDRIVE_QPS,
+            "settings_source": "default",
+            "restart_required_to_change": true,
+        })
+    }
+
+    pub(super) async fn objects_document(_query: &ObjectsQuery) -> Result<Value, ControlError> {
+        Err(ControlError::not_running())
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +353,18 @@ mod tests {
         assert_eq!(restore_start(br#"{"bucket":"photos"}"#).await, Err(ControlError::not_running()));
         assert_eq!(restore_status().await, Err(ControlError::not_running()));
         assert_eq!(restore_cancel().await, Err(ControlError::not_running()));
+    }
+
+    #[tokio::test]
+    async fn config_document_without_a_service_reports_backup_off_and_never_a_secret() {
+        let doc = config_document().await;
+        assert_eq!(doc["enabled"], json!(false));
+        assert_eq!(doc["running"], json!(false));
+        assert_eq!(doc["credentials_configured"], json!(false));
+        assert_eq!(doc["restart_required_to_change"], json!(true));
+        assert_eq!(doc["buckets"], json!(["*"]));
+        let text = doc.to_string();
+        assert!(!text.contains("private_key") && !text.contains("credentials_secret"), "{text}");
     }
 
     #[test]

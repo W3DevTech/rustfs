@@ -77,6 +77,11 @@ pub fn drive_name(key: &str) -> String {
     name
 }
 
+/// Name of the folder a deployment's backup tree hangs from: `rustfs-<deployment-id>`.
+pub fn deployment_folder_name(deployment_id: &str) -> String {
+    format!("{ROOT_PREFIX}{deployment_id}")
+}
+
 /// Everything a restore needs besides the content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectMeta {
@@ -306,7 +311,7 @@ impl DriveLayout {
     pub async fn find_bucket_folder(&self, client: &DriveClient, bucket: &str) -> Result<Option<String>, BackupError> {
         let mut parent = self.base_id.clone();
         for name in [
-            format!("{ROOT_PREFIX}{}", self.deployment_id),
+            deployment_folder_name(&self.deployment_id),
             BACKUP_FOLDER.to_string(),
             bucket.to_string(),
         ] {
@@ -332,7 +337,7 @@ impl DriveLayout {
         }
         let mut parent = self.base_id.clone();
         for name in [
-            format!("{ROOT_PREFIX}{}", self.deployment_id),
+            deployment_folder_name(&self.deployment_id),
             BACKUP_FOLDER.to_string(),
             bucket.to_string(),
         ] {

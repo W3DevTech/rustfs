@@ -12,20 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Google Drive backup admin routes: `GET /v3/backup/status`, the control routes
+//! Google Drive backup admin routes: `GET /v3/backup/status`, the read-only console views
+//! `GET /v3/backup/config` and `GET /v3/backup/objects`, the control routes
 //! `POST /v3/backup/{reconcile,pause,resume}`, and restore (`POST /v3/backup/restore`,
 //! `POST /v3/backup/restore/cancel`, `GET /v3/backup/restore/status`). Responses carry counts and labels only, never
-//! credentials, object keys or Drive file IDs. The TTL lifecycle helper `PUT /v3/backup/lifecycle`
+//! credentials; only `/v3/backup/objects` names object keys and Drive file IDs, and it is authorized
+//! by the same read-only status action. The TTL lifecycle helper `PUT /v3/backup/lifecycle`
 //! lives with the tier handlers.
 
 use crate::admin::auth::authorize_admin_request;
 use crate::admin::handlers::admin_json_response;
 use crate::admin::router::{AdminOperation, Operation, S3Router};
 use crate::admin::runtime_sources::{
-    BackupControl, ControlError, backup_restore_status, backup_status, cancel_backup_restore, control_backup,
-    start_backup_restore,
+    BackupControl, ControlError, ObjectsQuery, backup_config_document, backup_objects_document, backup_restore_status,
+    backup_status, cancel_backup_restore, control_backup, current_tier_config_handle, start_backup_restore,
 };
-use crate::admin::storage_api::s3::{Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result};
+use crate::admin::storage_api::s3::{self, Body, S3Error, S3ErrorCode, S3Request, S3Response, S3Result};
+use crate::admin::storage_api::tier::{TierConfig, TierType};
 use crate::admin::utils::read_compatible_admin_body;
 use crate::server::ADMIN_PREFIX;
 use http::StatusCode;
@@ -33,19 +36,35 @@ use hyper::Method;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_policy::policy::action::{Action, AdminAction};
-use serde_json::json;
-use tracing::info;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tracing::{info, warn};
 
 const LOG_COMPONENT_ADMIN: &str = "admin";
 const LOG_SUBSYSTEM_BACKUP: &str = "backup_gdrive";
 const EVENT_ADMIN_BACKUP_CONTROL: &str = "admin_backup_control";
 const EVENT_ADMIN_BACKUP_RESTORE: &str = "admin_backup_restore";
+const EVENT_ADMIN_BACKUP_INVENTORY: &str = "admin_backup_inventory";
+
+/// Page size of `GET /v3/backup/objects` when `max-keys` is absent, and its ceiling.
+const DEFAULT_OBJECTS_MAX_KEYS: u16 = 100;
+const MAX_OBJECTS_MAX_KEYS: u16 = 1000;
 
 pub fn register_backup_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     r.insert(
         Method::GET,
         format!("{ADMIN_PREFIX}/v3/backup/status").as_str(),
         AdminOperation(&BackupStatusHandler {}),
+    )?;
+    r.insert(
+        Method::GET,
+        format!("{ADMIN_PREFIX}/v3/backup/config").as_str(),
+        AdminOperation(&BackupConfigHandler {}),
+    )?;
+    r.insert(
+        Method::GET,
+        format!("{ADMIN_PREFIX}/v3/backup/objects").as_str(),
+        AdminOperation(&BackupObjectsHandler {}),
     )?;
     r.insert(
         Method::POST,
@@ -114,6 +133,127 @@ impl Operation for BackupStatusHandler {
     async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
         let cred = authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::BackupStatusAction)]).await?;
         admin_json_response(req.uri.path(), &cred.secret_key, StatusCode::OK, &backup_status())
+    }
+}
+
+/// A configured Google Drive ILM tier as the console sees it: the Drive location, never the credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct DriveTierView {
+    name: String,
+    shared_drive_id: String,
+    folder_id: String,
+    prefix: String,
+}
+
+/// Every Google Drive tier among `configs`, by name. A `TierGDrive` carries the service-account key, so
+/// the view is built field by field from the location fields only.
+fn drive_tiers(configs: &[TierConfig]) -> Vec<DriveTierView> {
+    let mut tiers: Vec<DriveTierView> = configs
+        .iter()
+        .filter(|config| config.tier_type == TierType::GDrive)
+        .filter_map(|config| {
+            let backend = config.gdrive.as_ref()?;
+            Some(DriveTierView {
+                name: if config.name.is_empty() {
+                    backend.name.clone()
+                } else {
+                    config.name.clone()
+                },
+                shared_drive_id: backend.shared_drive_id.clone(),
+                folder_id: backend.folder_id.clone(),
+                prefix: backend.prefix.clone(),
+            })
+        })
+        .collect();
+    tiers.sort_by(|a, b| a.name.cmp(&b.name));
+    tiers
+}
+
+/// The effective backup configuration with the configured Drive tiers appended.
+fn config_response(mut document: Value, tiers: Vec<DriveTierView>) -> Value {
+    if let Value::Object(fields) = &mut document {
+        fields.insert("tiers".to_string(), serde_json::to_value(tiers).unwrap_or_else(|_| json!([])));
+    }
+    document
+}
+
+/// `GET /v3/backup/config`: the effective Drive backup settings of this node (no secrets) and the Drive tiers.
+pub struct BackupConfigHandler {}
+
+#[async_trait::async_trait]
+impl Operation for BackupConfigHandler {
+    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+        let cred = authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::BackupStatusAction)]).await?;
+        let tiers = {
+            let handle = current_tier_config_handle();
+            let manager = handle.read().await;
+            drive_tiers(&manager.list_tiers())
+        };
+        let body = config_response(backup_config_document().await, tiers);
+        admin_json_response(req.uri.path(), &cred.secret_key, StatusCode::OK, &body)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ObjectsParams {
+    bucket: Option<String>,
+    prefix: Option<String>,
+    marker: Option<String>,
+    #[serde(rename = "max-keys")]
+    max_keys: Option<String>,
+}
+
+/// Validate the query of `GET /v3/backup/objects`: `bucket` is required and `max-keys` is 1..=1000.
+fn parse_objects_query(query: Option<&str>) -> S3Result<ObjectsQuery> {
+    let params: ObjectsParams = serde_urlencoded::from_str(query.unwrap_or_default())
+        .map_err(|_| s3::error(S3ErrorCode::InvalidArgument, "the query string could not be decoded"))?;
+    let bucket = params
+        .bucket
+        .filter(|bucket| !bucket.is_empty())
+        .ok_or_else(|| s3::error(S3ErrorCode::InvalidArgument, "bucket is required"))?;
+    let max_keys = match params.max_keys.as_deref() {
+        None | Some("") => DEFAULT_OBJECTS_MAX_KEYS,
+        Some(value) => value
+            .parse::<u16>()
+            .ok()
+            .filter(|keys| (1..=MAX_OBJECTS_MAX_KEYS).contains(keys))
+            .ok_or_else(|| {
+                s3::error(
+                    S3ErrorCode::InvalidArgument,
+                    format!("max-keys must be an integer between 1 and {MAX_OBJECTS_MAX_KEYS}"),
+                )
+            })?,
+    };
+    Ok(ObjectsQuery {
+        bucket,
+        prefix: params.prefix.unwrap_or_default(),
+        marker: params.marker.filter(|marker| !marker.is_empty()),
+        max_keys,
+    })
+}
+
+/// `GET /v3/backup/objects`: where the latest version of each object of a bucket lives (disk, disk and Drive
+/// backup, or the Drive tier only). Authorized by the read-only status action.
+pub struct BackupObjectsHandler {}
+
+#[async_trait::async_trait]
+impl Operation for BackupObjectsHandler {
+    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+        let cred = authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::BackupStatusAction)]).await?;
+        let query = parse_objects_query(req.uri.query())?;
+        let body = backup_objects_document(&query).await.map_err(|err| {
+            if err.status.is_server_error() {
+                warn!(
+                    event = EVENT_ADMIN_BACKUP_INVENTORY,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_BACKUP,
+                    result = err.code,
+                    "admin backup inventory"
+                );
+            }
+            control_error(err)
+        })?;
+        admin_json_response(req.uri.path(), &cred.secret_key, StatusCode::OK, &body)
     }
 }
 
@@ -228,8 +368,10 @@ mod tests {
 
     #[tokio::test]
     async fn every_backup_route_refuses_a_request_without_credentials() {
-        let operations: [(&dyn Operation, Method, &'static str); 7] = [
+        let operations: [(&dyn Operation, Method, &'static str); 9] = [
             (&BackupStatusHandler {}, Method::GET, "/rustfs/admin/v3/backup/status"),
+            (&BackupConfigHandler {}, Method::GET, "/rustfs/admin/v3/backup/config"),
+            (&BackupObjectsHandler {}, Method::GET, "/rustfs/admin/v3/backup/objects?bucket=photos"),
             (&BackupReconcileHandler {}, Method::POST, "/rustfs/admin/v3/backup/reconcile"),
             (&BackupPauseHandler {}, Method::POST, "/rustfs/admin/v3/backup/pause"),
             (&BackupResumeHandler {}, Method::POST, "/rustfs/admin/v3/backup/resume"),
@@ -269,7 +411,23 @@ mod tests {
         assert_eq!(production.matches("AdminAction::BackupControlAction").count(), 1);
         // The restore routes are the only users of the restore action, and they never take a weaker one.
         assert_eq!(production.matches("AdminAction::BackupRestoreAction").count(), 3);
-        assert_eq!(production.matches("authorize_admin_request(").count(), 5);
+        assert_eq!(production.matches("authorize_admin_request(").count(), 7);
+        // The two console views are read-only: they take the status action and no stronger one.
+        for handler in ["BackupConfigHandler", "BackupObjectsHandler"] {
+            let body = production
+                .split_once(&format!("impl Operation for {handler}"))
+                .unwrap_or_else(|| panic!("{handler} should exist"))
+                .1
+                .split("\n/// ")
+                .next()
+                .expect("handler body");
+            assert_eq!(body.matches("authorize_admin_request(").count(), 1, "{handler}");
+            assert!(body.contains("AdminAction::BackupStatusAction"), "{handler}");
+            assert!(
+                !body.contains("BackupControlAction") && !body.contains("BackupRestoreAction"),
+                "{handler}"
+            );
+        }
         for handler in [
             "BackupRestoreHandler",
             "BackupRestoreCancelHandler",
@@ -296,6 +454,111 @@ mod tests {
                 .expect("handler body");
             assert!(body.contains("run_control("), "{handler} must authorize through run_control");
             assert!(!body.contains("BackupStatusAction"), "{handler} must not accept the read-only action");
+        }
+    }
+
+    /// Fake key body with its PEM markers assembled at run time, so no key-shaped literal sits in the source.
+    fn key_material() -> String {
+        format!("-----{} PRIVATE KEY-----\nSECRETKEYMATERIAL\n-----{} PRIVATE KEY-----\n", "BEGIN", "END")
+    }
+
+    fn drive_tier(name: &str, shared_drive: &str, folder: &str, prefix: &str) -> TierConfig {
+        let creds =
+            serde_json::json!({ "client_email": "t@p.iam.gserviceaccount.com", "private_key": key_material() }).to_string();
+        serde_json::from_value(json!({
+            "type": "gdrive",
+            "Name": name,
+            "gdrive": {
+                "name": name,
+                "creds": creds,
+                "sharedDriveId": shared_drive,
+                "folderId": folder,
+                "prefix": prefix,
+            },
+        }))
+        .expect("a drive tier config deserializes")
+    }
+
+    #[test]
+    fn only_drive_tiers_are_listed_by_name_without_their_credentials() {
+        let other = TierConfig {
+            tier_type: TierType::S3,
+            name: "WARM".to_string(),
+            ..Default::default()
+        };
+        let configs = [
+            drive_tier("ZETA-DRIVE", "0Azeta", "", "z/"),
+            other,
+            drive_tier("COLD-DRIVE", "0Acold", "folder1", ""),
+        ];
+        let tiers = drive_tiers(&configs);
+        assert_eq!(
+            tiers,
+            vec![
+                DriveTierView {
+                    name: "COLD-DRIVE".into(),
+                    shared_drive_id: "0Acold".into(),
+                    folder_id: "folder1".into(),
+                    prefix: String::new()
+                },
+                DriveTierView {
+                    name: "ZETA-DRIVE".into(),
+                    shared_drive_id: "0Azeta".into(),
+                    folder_id: String::new(),
+                    prefix: "z/".into()
+                },
+            ]
+        );
+        let body = config_response(json!({ "enabled": false }), tiers).to_string();
+        for forbidden in ["private_key", "PRIVATE KEY", "SECRETKEYMATERIAL", "creds", "client_email"] {
+            assert!(!body.contains(forbidden), "response leaks {forbidden}: {body}");
+        }
+        assert!(body.contains("\"tiers\"") && body.contains("COLD-DRIVE"));
+    }
+
+    #[test]
+    fn config_response_lists_no_tiers_as_an_empty_array() {
+        let body = config_response(json!({ "enabled": false }), Vec::new());
+        assert_eq!(body, json!({ "enabled": false, "tiers": [] }));
+    }
+
+    #[test]
+    fn objects_query_requires_a_bucket_and_defaults_the_page_size() {
+        let query = parse_objects_query(Some("bucket=photos")).expect("bucket alone is valid");
+        assert_eq!(
+            query,
+            ObjectsQuery {
+                bucket: "photos".into(),
+                prefix: String::new(),
+                marker: None,
+                max_keys: 100
+            }
+        );
+        let query = parse_objects_query(Some("bucket=photos&prefix=2024%2F&marker=2024%2Fa.jpg&max-keys=1000"))
+            .expect("full query is valid");
+        assert_eq!(
+            (query.prefix.as_str(), query.marker.as_deref(), query.max_keys),
+            ("2024/", Some("2024/a.jpg"), 1000)
+        );
+        assert_eq!(parse_objects_query(Some("bucket=b&marker=")).expect("empty marker").marker, None);
+        assert_eq!(parse_objects_query(Some("bucket=b&max-keys=1")).expect("one key").max_keys, 1);
+    }
+
+    #[test]
+    fn objects_query_rejects_a_missing_bucket_and_out_of_range_page_sizes() {
+        for query in [
+            None,
+            Some(""),
+            Some("prefix=a"),
+            Some("bucket="),
+            Some("bucket=b&max-keys=0"),
+            Some("bucket=b&max-keys=1001"),
+            Some("bucket=b&max-keys=-1"),
+            Some("bucket=b&max-keys=abc"),
+            Some("bucket=b&max-keys=70000"),
+        ] {
+            let err = parse_objects_query(query).expect_err("an invalid objects query must be refused");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "{query:?}");
         }
     }
 

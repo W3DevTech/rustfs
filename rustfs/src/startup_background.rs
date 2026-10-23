@@ -196,6 +196,8 @@ async fn init_backup_gdrive_runtime(store: Arc<ECStore>) {
             rustfs_backup::hint::install(service.hint_sender());
             let service = Arc::new(service);
             rustfs_backup::install_service(service.clone());
+            let source = rustfs_backup::view::detect_settings_source(stored.as_ref(), &|key| rustfs_utils::get_env_opt_str(key));
+            rustfs_backup::install_config_view(rustfs_backup::ConfigView::from_config(&config, source));
             crate::app::backup_admin::register_metrics();
             service.spawn(cancel);
             info!(

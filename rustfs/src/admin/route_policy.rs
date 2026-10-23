@@ -393,6 +393,18 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/backup/config",
+        BACKUP_STATUS,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/backup/objects",
+        BACKUP_STATUS,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
         HttpMethod::Post,
         "/rustfs/admin/v3/backup/reconcile",
         BACKUP_CONTROL,
@@ -2507,6 +2519,13 @@ mod tests {
     #[test]
     fn route_policy_splits_backup_into_status_and_control_actions() {
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/backup/status", BACKUP_STATUS);
+        // The console views are reads under the same status action; neither control nor restore reaches them.
+        for path in ["/rustfs/admin/v3/backup/config", "/rustfs/admin/v3/backup/objects"] {
+            assert_action(HttpMethod::Get, path, BACKUP_STATUS);
+            assert_not_action(HttpMethod::Get, path, BACKUP_CONTROL);
+            assert_not_action(HttpMethod::Get, path, BACKUP_RESTORE);
+            assert_not_action(HttpMethod::Get, path, SET_TIER);
+        }
         for path in [
             "/rustfs/admin/v3/backup/reconcile",
             "/rustfs/admin/v3/backup/pause",

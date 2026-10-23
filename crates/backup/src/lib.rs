@@ -25,6 +25,7 @@ pub mod error;
 pub mod fast_path;
 pub mod gc;
 pub mod hint;
+pub mod inventory;
 pub mod layout;
 pub mod reconciler;
 pub mod report;
@@ -34,6 +35,7 @@ pub mod stats;
 pub mod status;
 pub mod storage;
 pub mod storage_api;
+pub mod view;
 pub mod worker;
 
 #[cfg(test)]
@@ -45,6 +47,7 @@ pub use config::{BackupConfig, BucketSelector};
 pub use error::{BackupError, StoreError};
 pub use gc::GcReport;
 pub use hint::{Hint, HintSender, notify_object_changed};
+pub use inventory::{BackupState, Classification, InventoryEntry, InventoryError, InventoryPage, ObjectLocation};
 pub use reconciler::{CycleEnd, CycleReport};
 pub use report::ServiceReport;
 pub use restore::{RestoreCancel, RestoreError, RestoreRequest, RestoreState, RestoreStatus};
@@ -52,6 +55,7 @@ pub use service::{BackupService, EcBackupService, install_service, installed_ser
 pub use stats::StatsSnapshot;
 pub use storage::{RestoreReader, RestoreWrite, RestoreWriter};
 pub use storage_api::EcStoreBackend;
+pub use view::{ConfigView, SettingsSource, effective_config_view, install_config_view};
 
 pub(crate) const LOG_COMPONENT_BACKUP: &str = "backup";
 pub(crate) const LOG_SUBSYSTEM_GDRIVE: &str = "gdrive";

@@ -17,7 +17,9 @@
 #![recursion_limit = "256"]
 
 use rustfs_backup::storage::BackupStorage;
-use rustfs_backup::{BackupConfig, BackupService, BucketSelector, CycleEnd, EcStoreBackend};
+use rustfs_backup::{
+    BackupConfig, BackupService, BackupState, BucketSelector, CycleEnd, EcStoreBackend, InventoryError, ObjectLocation,
+};
 use rustfs_gdrive_client::FOLDER_MIME_TYPE;
 use rustfs_gdrive_client::fake_drive::FakeDrive;
 use rustfs_test_utils::TestECStoreEnv;
@@ -128,6 +130,17 @@ async fn backs_up_a_real_store_and_recognizes_its_own_stamps_body() {
     let items_before = drive.files().len();
     let updated = b"small object, edited".to_vec();
     env.put_object_bytes("photos", "a/small.txt", updated.clone()).await;
+    // An overwrite drops the record with the old metadata, so before the next pass the edited key is local with no backup.
+    let pending = backend
+        .inventory_page("photos", "a/", None, 100)
+        .await
+        .expect("inventory of a/");
+    let row = pending.entries.first().expect("a/small.txt is listed");
+    assert_eq!(row.key, "a/small.txt");
+    assert_eq!(
+        (row.classification.location, row.classification.backup_state),
+        (ObjectLocation::Local, BackupState::None)
+    );
     let third = service.run_once(&cancel).await.expect("third pass");
     assert_eq!((third.uploaded, third.up_to_date), (1, 2), "{third:?}");
     assert_eq!(content_of(&drive, "a/small.txt"), updated);
@@ -148,7 +161,53 @@ async fn backs_up_a_real_store_and_recognizes_its_own_stamps_body() {
     let after = service.run_once(&cancel).await.expect("pass after the lock is released");
     assert_eq!((after.end, after.failed), (CycleEnd::Completed, 0), "{after:?}");
 
+    inventory_reports_where_each_object_lives(&backend).await;
     resumes_a_real_walk_from_a_saved_cursor(&env, &backend).await;
+}
+
+/// The console inventory against the real listing: backed-up objects are local and on Drive, pages resume
+/// strictly after the marker, and an unknown or internal bucket is `NoSuchBucket`.
+async fn inventory_reports_where_each_object_lives(backend: &Arc<EcStoreBackend>) {
+    let page = backend.inventory_page("photos", "", None, 100).await.expect("full inventory");
+    let keys: Vec<&str> = page.entries.iter().map(|entry| entry.key.as_str()).collect();
+    assert_eq!(keys, ["a/small.txt", "large.bin"]);
+    assert!(!page.truncated && page.next_marker.is_none(), "{page:?}");
+    for entry in &page.entries {
+        assert_eq!(entry.classification.location, ObjectLocation::LocalAndDrive, "{}", entry.key);
+        assert_eq!(entry.classification.backup_state, BackupState::Current, "{}", entry.key);
+        assert!(entry.classification.drive_file_id.is_some() && entry.classification.backed_up_at.is_some());
+        assert!(entry.last_modified.as_deref().is_some_and(|time| time.ends_with('Z')), "{entry:?}");
+        assert!(!entry.etag.is_empty() && !entry.etag.contains('"'), "{entry:?}");
+    }
+
+    let first = backend.inventory_page("photos", "", None, 1).await.expect("first page");
+    assert_eq!(first.entries.len(), 1);
+    assert!(first.truncated, "{first:?}");
+    let marker = first.next_marker.clone().expect("a truncated page names its marker");
+    assert_eq!(marker, "a/small.txt");
+    let second = backend
+        .inventory_page("photos", "", Some(&marker), 1)
+        .await
+        .expect("second page");
+    assert_eq!(second.entries.iter().map(|entry| entry.key.as_str()).collect::<Vec<_>>(), ["large.bin"]);
+    assert!(!second.truncated && second.next_marker.is_none(), "{second:?}");
+
+    // An overwritten key lists once, as its latest version.
+    let docs = backend
+        .inventory_page("docs", "", None, 100)
+        .await
+        .expect("overwritten-key inventory");
+    assert_eq!(docs.entries.len(), 1, "{docs:?}");
+    assert_eq!(docs.entries[0].size, Some(11), "{docs:?}");
+
+    assert_eq!(
+        backend.inventory_page("no-such-bucket", "", None, 10).await,
+        Err(InventoryError::NoSuchBucket)
+    );
+    assert_eq!(
+        backend.inventory_page(".rustfs.sys", "", None, 10).await,
+        Err(InventoryError::NoSuchBucket)
+    );
 }
 
 /// A pass that stops on the upload budget leaves a cursor in the real config store; the next pass
