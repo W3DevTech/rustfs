@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `ServiceAccountTokens` with a real (generated) RSA key: the credential flow signs a bearer JWT
-//! locally, and `DriveClient` presents exactly that token to the API.
+//! `ServiceAccountTokens` with a real (generated) RSA key against the fake's OAuth token endpoint:
+//! the provider signs a JWT-bearer assertion, exchanges it for an access token, and `DriveClient`
+//! presents that access token to the API.
 
 use futures::future::BoxFuture;
 use rcgen::{KeyPair, PKCS_RSA_SHA256};
@@ -23,18 +24,17 @@ use rustfs_gdrive_client::{DRIVE_SCOPE, DriveClient, DriveError, ServiceAccountT
 use std::sync::Arc;
 
 const CLIENT_EMAIL: &str = "backup@rustfs-test.iam.gserviceaccount.com";
-const KEY_ID: &str = "test-key-id";
 
-fn generated_key_json() -> String {
+fn key_json(token_uri: &str) -> String {
     let key = KeyPair::generate_for(&PKCS_RSA_SHA256).expect("generate RSA key pair");
     serde_json::json!({
         "type": "service_account",
         "project_id": "rustfs-test",
-        "private_key_id": KEY_ID,
+        "private_key_id": "test-key-id",
         "private_key": key.serialize_pem(),
         "client_email": CLIENT_EMAIL,
         "client_id": "1",
-        "token_uri": "https://oauth2.googleapis.com/token",
+        "token_uri": token_uri,
     })
     .to_string()
 }
@@ -64,76 +64,99 @@ impl TokenProvider for Shared {
 }
 
 #[tokio::test]
-async fn service_account_issues_a_signed_drive_scoped_jwt() {
-    let tokens = ServiceAccountTokens::from_json(&generated_key_json()).expect("usable key");
-    let header = tokens.authorization(false).await.expect("token");
+async fn exchanges_a_drive_scoped_assertion_and_caches_the_access_token() {
+    let drive = FakeDrive::start().await.expect("start fake drive");
+    drive.require_token("issued-access-token");
+    let tokens = ServiceAccountTokens::from_json(&key_json(&drive.token_uri())).expect("usable key");
+
+    let header = tokens.authorization(false).await.expect("token exchange");
+    assert_eq!(bearer(&header), "issued-access-token", "Drive must receive the exchanged access token");
     assert!(header.is_sensitive(), "token header must be marked sensitive");
     assert!(
-        !format!("{tokens:?} {header:?}").contains(bearer(&header)),
+        !format!("{tokens:?} {header:?}").contains("issued-access-token"),
         "Debug output leaked the token"
     );
 
-    let jwt = bearer(&header);
-    let segments: Vec<&str> = jwt.split('.').collect();
+    let assertions = drive.token_assertions();
+    assert_eq!(assertions.len(), 1, "one exchange for the first token");
+    let segments: Vec<&str> = assertions[0].split('.').collect();
     assert_eq!(segments.len(), 3, "header.claims.signature");
-    let head = decode_segment(segments[0]);
-    assert_eq!(head["alg"], "RS256");
-    assert_eq!(head["kid"], KEY_ID);
+    assert_eq!(decode_segment(segments[0])["alg"], "RS256");
     let claims = decode_segment(segments[1]);
     assert_eq!(claims["iss"], CLIENT_EMAIL);
-    assert_eq!(claims["sub"], CLIENT_EMAIL);
     assert_eq!(claims["scope"], DRIVE_SCOPE);
-    assert!(claims["exp"].as_i64() > claims["iat"].as_i64(), "token must expire after it is issued");
+    assert_eq!(claims["aud"], drive.token_uri(), "the assertion audience is the token endpoint");
+    assert!(
+        claims["exp"].as_u64() > claims["iat"].as_u64(),
+        "assertion must expire after it is issued"
+    );
     assert!(!segments[2].is_empty(), "signature segment must be present");
 
-    let refreshed = tokens.authorization(true).await.expect("token after forced refresh");
-    let refreshed_claims = decode_segment(bearer(&refreshed).split('.').nth(1).expect("claims segment"));
-    assert_eq!(refreshed_claims["scope"], DRIVE_SCOPE);
+    tokens.authorization(false).await.expect("cached token");
+    assert_eq!(
+        drive.token_assertions().len(),
+        1,
+        "a valid cached token must not trigger another exchange"
+    );
+    tokens.authorization(true).await.expect("token after forced refresh");
+    assert_eq!(drive.token_assertions().len(), 2, "a forced refresh must perform a new exchange");
 }
 
 #[tokio::test]
-async fn client_presents_the_service_account_token_to_drive() {
+async fn client_presents_the_exchanged_token_to_drive() {
     let drive = FakeDrive::start().await.expect("start fake drive");
-    let tokens = Arc::new(ServiceAccountTokens::from_json(&generated_key_json()).expect("usable key"));
-    let header = tokens.authorization(false).await.expect("token");
-    drive.require_token(bearer(&header));
-
+    drive.require_token("drive-access-token");
+    let tokens = Arc::new(ServiceAccountTokens::from_json(&key_json(&drive.token_uri())).expect("usable key"));
     let client = DriveClient::with_token_provider(Arc::new(Shared(tokens)), drive.client_options()).expect("build client");
+
     let folder = client
         .ensure_folder(drive.drive_id(), "signed-in")
         .await
-        .expect("a request signed by the service account is accepted");
+        .expect("a request with the exchanged token is accepted");
     assert!(drive.file(&folder).is_some(), "folder must exist in the fake");
 
-    drive.require_token("some-other-token");
-    let err = client
-        .ensure_folder(drive.drive_id(), "rejected")
+    let anonymous = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client")
+        .get(format!("{}/drive/v3/files/{}?supportsAllDrives=true", drive.base_url(), drive.drive_id()))
+        .send()
         .await
-        .expect_err("a token Drive rejects must surface as an error");
-    assert!(matches!(err, DriveError::Auth(_)), "got {err:?}");
+        .expect("anonymous request");
+    assert_eq!(anonymous.status().as_u16(), 401, "a request without a token is refused");
 }
 
 #[tokio::test]
-async fn a_fake_that_accepts_any_token_still_refuses_a_request_without_one() {
+async fn token_endpoint_failures_keep_the_oauth_reason_and_retry_class() {
     let drive = FakeDrive::start().await.expect("start fake drive");
-    drive.accept_any_token();
+    let tokens = ServiceAccountTokens::from_json(&key_json(&drive.token_uri())).expect("usable key");
 
-    let tokens = Arc::new(ServiceAccountTokens::from_json(&generated_key_json()).expect("usable key"));
-    let client = DriveClient::with_token_provider(Arc::new(Shared(tokens)), drive.client_options()).expect("build client");
-    client
-        .ensure_folder(drive.drive_id(), "any-token")
+    drive.fail_token_exchange(Some((400, "invalid_grant")));
+    let err = tokens.authorization(false).await.expect_err("a rejected grant must fail");
+    match &err {
+        DriveError::Auth(reason) => assert!(reason.contains("invalid_grant"), "reason must name the OAuth error: {reason}"),
+        other => panic!("expected Auth, got {other:?}"),
+    }
+    assert!(!err.is_retryable(), "a rejected grant is not retryable");
+
+    drive.fail_token_exchange(Some((503, "temporarily_unavailable")));
+    let err = tokens
+        .authorization(false)
         .await
-        .expect("a signed token is accepted without knowing it in advance");
+        .expect_err("an unavailable endpoint must fail");
+    assert!(matches!(err, DriveError::Transient(503)), "got {err:?}");
+    assert!(err.is_retryable(), "a 5xx from the token endpoint is retryable");
 
-    let raw = reqwest::Client::builder().no_proxy().build().expect("http client");
-    let url = format!("{}/drive/v3/files/{}?supportsAllDrives=true", drive.base_url(), drive.drive_id());
-    let anonymous = raw.get(&url).send().await.expect("anonymous request");
-    assert_eq!(anonymous.status().as_u16(), 401);
-
-    drive.require_token("exact-token");
-    let err = client
-        .ensure_folder(drive.drive_id(), "now-rejected")
+    drive.fail_token_exchange(None);
+    tokens
+        .authorization(false)
         .await
-        .expect_err("requiring a token turns the wildcard off");
+        .expect("the exchange recovers once the endpoint does");
+}
+
+#[test]
+fn a_token_endpoint_without_https_is_refused() {
+    let err = ServiceAccountTokens::from_json(&key_json("http://oauth.example.com/token"))
+        .expect_err("a plain-HTTP token endpoint off loopback must be refused");
     assert!(matches!(err, DriveError::Auth(_)), "got {err:?}");
 }

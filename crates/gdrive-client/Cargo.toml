@@ -37,6 +37,7 @@ test-util = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "tokio/net"]
 e2e-test-hooks = []
 
 [dependencies]
+base64-simd.workspace = true
 bytes.workspace = true
 futures.workspace = true
 google-cloud-auth.workspace = true
@@ -55,7 +56,6 @@ hyper-util = { workspace = true, features = ["tokio"], optional = true }
 http-body-util = { workspace = true, optional = true }
 
 [dev-dependencies]
-base64-simd.workspace = true
 rcgen.workspace = true
 rustfs-gdrive-client = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "sync", "time"] }

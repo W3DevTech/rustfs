@@ -163,6 +163,10 @@ struct State {
     accept_any_token: bool,
     item_limit: Option<usize>,
     page_size_cap: Option<usize>,
+    /// Assertions received by the OAuth token endpoint, oldest first.
+    token_assertions: Vec<String>,
+    /// When set, the token endpoint answers with this status and OAuth `error` code.
+    token_failure: Option<(u16, String)>,
 }
 
 struct Shared {
@@ -278,6 +282,22 @@ impl FakeDrive {
         DriveClient::with_token_provider(Arc::new(StaticToken::new(DEFAULT_TOKEN)?), options)
     }
 
+    /// OAuth token endpoint of this fake, for a service-account key's `token_uri`. It accepts a
+    /// JWT-bearer grant and issues the token Drive calls currently require.
+    pub fn token_uri(&self) -> String {
+        format!("{}/token", self.base_url())
+    }
+
+    /// Assertions the token endpoint received, oldest first.
+    pub fn token_assertions(&self) -> Vec<String> {
+        self.shared.lock().token_assertions.clone()
+    }
+
+    /// Make the token endpoint fail with `status` and OAuth error code `error`; `None` restores it.
+    pub fn fail_token_exchange(&self, failure: Option<(u16, &str)>) {
+        self.shared.lock().token_failure = failure.map(|(status, error)| (status, error.to_string()));
+    }
+
     /// Reject requests whose bearer token differs from `token` with 401.
     pub fn require_token(&self, token: &str) {
         let mut state = self.shared.lock();
@@ -350,6 +370,9 @@ async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Body> {
         .map(|url| url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect())
         .unwrap_or_default();
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if parts.method == Method::POST && segments == ["token"] {
+        return token_exchange(&shared, &body);
+    }
     let op = classify(&parts.method, &segments, &query, &parts.headers);
 
     let mut response = match op {
@@ -480,6 +503,35 @@ fn dispatch(
         }
         FakeOp::UploadChunk | FakeOp::UploadStatus => session_put(&mut state, id(2), &parts.headers, body, fault),
     }
+}
+
+/// OAuth 2.0 JWT-bearer token endpoint: validates the grant shape, records the assertion and issues
+/// the token Drive calls currently require.
+fn token_exchange(shared: &Arc<Shared>, body: &Bytes) -> Response<Body> {
+    let mut state = shared.lock();
+    if let Some((status, error)) = state.token_failure.clone() {
+        return json_response(status, &json!({ "error": error, "error_description": "injected token failure" }));
+    }
+    let form: HashMap<String, String> = Url::parse(&format!("http://fake/?{}", String::from_utf8_lossy(body)))
+        .map(|url| url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect())
+        .unwrap_or_default();
+    let grant_ok = form
+        .get("grant_type")
+        .is_some_and(|g| g == "urn:ietf:params:oauth:grant-type:jwt-bearer");
+    let assertion = form.get("assertion").cloned().unwrap_or_default();
+    if !grant_ok || assertion.split('.').count() != 3 {
+        return json_response(
+            400,
+            &json!({ "error": "invalid_request", "error_description": "expected a JWT-bearer grant" }),
+        );
+    }
+    state.token_assertions.push(assertion);
+    let token = if state.accept_any_token || state.required_token.is_empty() {
+        DEFAULT_TOKEN.to_string()
+    } else {
+        state.required_token.clone()
+    };
+    json_response(200, &json!({ "access_token": token, "expires_in": 3600, "token_type": "Bearer" }))
 }
 
 fn classify(method: &Method, segments: &[&str], query: &HashMap<String, String>, headers: &hyper::HeaderMap) -> Option<FakeOp> {
