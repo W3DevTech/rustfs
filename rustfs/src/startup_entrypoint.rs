@@ -1745,6 +1745,7 @@ fn enabled_build_features() -> Vec<String> {
         (cfg!(feature = "ftps"), "ftps"),
         (cfg!(feature = "full"), "full"),
         (cfg!(feature = "gcs"), "gcs"),
+        (cfg!(feature = "gdrive"), "gdrive"),
         (cfg!(feature = "hotpath"), "hotpath"),
         (cfg!(feature = "hotpath-alloc"), "hotpath-alloc"),
         (cfg!(feature = "hotpath-cpu"), "hotpath-cpu"),

@@ -234,6 +234,10 @@ mod cluster_multidrive_pool_test;
 #[cfg(test)]
 mod inline_fast_path_cluster_test;
 
+// Google Drive backup, restore and ILM tier against a fake Drive server.
+#[cfg(test)]
+mod gdrive_backup_restore_test;
+
 // backlog#2207: two-node gate for the cluster-authoritative tier stats contract.
 #[cfg(test)]
 mod tier_stats_cluster_test;

@@ -17,6 +17,7 @@ pub(crate) mod account_audit;
 pub mod account_info;
 pub mod audit;
 mod audit_runtime_config;
+pub mod backup;
 pub mod batch_job;
 pub mod bucket_meta;
 pub mod bucket_recovery;

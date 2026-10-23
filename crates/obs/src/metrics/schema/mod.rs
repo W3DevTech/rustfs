@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod audit;
+pub mod backup_gdrive;
 pub mod bucket;
 pub mod bucket_replication;
 pub mod cluster;

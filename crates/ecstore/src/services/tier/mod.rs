@@ -28,6 +28,8 @@ pub mod warm_backend_aliyun;
 pub mod warm_backend_azure;
 #[cfg(feature = "gcs")]
 pub mod warm_backend_gcs;
+#[cfg(feature = "gdrive")]
+pub mod warm_backend_gdrive;
 pub mod warm_backend_huaweicloud;
 pub mod warm_backend_minio;
 pub mod warm_backend_r2;

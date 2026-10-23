@@ -18,6 +18,11 @@ use crate::admin::storage_api::runtime_sources::{
 pub(crate) use crate::app::admin_usecase::{
     AdminPoolStatus, DefaultAdminUsecase, QueryPoolStatusRequest, QueryServerInfoRequest,
 };
+pub(crate) use crate::app::backup_admin::{
+    BackupControl, ControlError, control as control_backup, restore_cancel as cancel_backup_restore,
+    restore_start as start_backup_restore, restore_status as backup_restore_status, status as backup_status,
+};
+pub(crate) use crate::app::bucket_usecase::{DefaultBucketUsecase, TIER_TTL_RULE_ID, TierTtlRuleOutcome};
 use crate::app::object_data_cache::ObjectDataCacheAdapter;
 use crate::app::object_usecase::DefaultObjectUsecase;
 use crate::runtime_sources as root_runtime_sources;

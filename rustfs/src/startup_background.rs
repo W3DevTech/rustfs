@@ -29,11 +29,15 @@ use rustfs_heal::{
 };
 use std::{io::Result, sync::Arc};
 use tracing::{debug, info};
+#[cfg(feature = "gdrive")]
+use tracing::{error, warn};
 
 const LOG_COMPONENT_MAIN: &str = "main";
 const LOG_SUBSYSTEM_STARTUP: &str = "startup";
 const EVENT_BACKGROUND_SERVICES_CONFIGURED: &str = "background_services_configured";
 const EVENT_ODM_BACKFILL_RECOVERY_CONFIGURED: &str = "odm_backfill_recovery_configured";
+#[cfg(feature = "gdrive")]
+const EVENT_BACKUP_GDRIVE_CONFIGURED: &str = "backup_gdrive_configured";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct BackgroundServicePlan {
@@ -93,6 +97,8 @@ pub(crate) async fn init_background_service_runtime(store: Arc<ECStore>) -> Resu
         "Background service startup resolved"
     );
 
+    #[cfg(feature = "gdrive")]
+    init_backup_gdrive_runtime(store.clone()).await;
     init_on_demand_migration_backfill_runtime(store).await;
 
     Ok(plan.scanner_enabled)
@@ -134,6 +140,86 @@ async fn init_on_demand_migration_backfill_runtime(store: Arc<ECStore>) {
         node = %node,
         "On-demand migration backfill recovery configured"
     );
+}
+
+/// Starts the Google Drive backup service when the `backup_gdrive` config subsystem (or
+/// `RUSTFS_BACKUP_GDRIVE_ENABLE`) enables it. A bad configuration is reported and leaves the server
+/// running without backup; it never blocks startup.
+#[cfg(feature = "gdrive")]
+async fn init_backup_gdrive_runtime(store: Arc<ECStore>) {
+    use rustfs_backup::{BackupConfig, BackupService, EcStoreBackend};
+
+    let deployment_id = EcStoreBackend::deployment_id().unwrap_or_default();
+    let stored = rustfs_config::server_config::get_global_server_config()
+        .and_then(|config| config.get_value(rustfs_config::BACKUP_GDRIVE_SUB_SYS, rustfs_config::DEFAULT_DELIMITER));
+    let config = match BackupConfig::resolve(&deployment_id, stored.as_ref()).await {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            debug!(
+                target: "rustfs::main::run",
+                event = EVENT_BACKUP_GDRIVE_CONFIGURED,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "disabled",
+                "Google Drive backup configured"
+            );
+            return;
+        }
+        Err(err) => {
+            error!(
+                target: "rustfs::main::run",
+                event = EVENT_BACKUP_GDRIVE_CONFIGURED,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "invalid_config",
+                error = %err,
+                "Google Drive backup is enabled but its configuration is invalid; backup is not started"
+            );
+            return;
+        }
+    };
+    let backend =
+        Arc::new(EcStoreBackend::new(store).with_restore_writer(Arc::new(crate::app::backup_restore::AppRestoreWriter)));
+    let Some(cancel) = backend.background_cancel_token() else {
+        warn!(
+            target: "rustfs::main::run",
+            event = EVENT_BACKUP_GDRIVE_CONFIGURED,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            state = "skipped_no_cancel_token",
+            "Google Drive backup configured"
+        );
+        return;
+    };
+    match BackupService::new(&config, backend) {
+        Ok(service) => {
+            rustfs_backup::hint::install(service.hint_sender());
+            let service = Arc::new(service);
+            rustfs_backup::install_service(service.clone());
+            crate::app::backup_admin::register_metrics();
+            service.spawn(cancel);
+            info!(
+                target: "rustfs::main::run",
+                event = EVENT_BACKUP_GDRIVE_CONFIGURED,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "started",
+                workers = config.workers,
+                "Google Drive backup configured"
+            );
+        }
+        Err(err) => {
+            error!(
+                target: "rustfs::main::run",
+                event = EVENT_BACKUP_GDRIVE_CONFIGURED,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "init_failed",
+                error = %err,
+                "Google Drive backup could not be initialized; backup is not started"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

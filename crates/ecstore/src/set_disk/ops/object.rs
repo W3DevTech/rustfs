@@ -8257,6 +8257,21 @@ async fn pause_delete_before_cleanup(bucket: &str) {
     }
 }
 
+const OPAQUE_REMOTE_VERSION_GATE_CLOSED: &str =
+    "opaque remote tier versions require the operator-attested live fleet capability gate";
+
+/// Refuse a transition before uploading when the tier always returns opaque remote versions and the fleet
+/// gate is closed: the commit would be rejected anyway, and the uploaded copy would only be cleaned up again.
+fn check_opaque_remote_version_gate_before_upload(
+    tier_returns_opaque_versions: bool,
+    remote_version_state_writer_enabled: bool,
+) -> std::io::Result<()> {
+    if tier_returns_opaque_versions && !remote_version_state_writer_enabled {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, OPAQUE_REMOTE_VERSION_GATE_CLOSED));
+    }
+    Ok(())
+}
+
 fn persisted_transition_version_with_gate(
     remote_version: &str,
     remote_version_state_writer_enabled: bool,
@@ -8271,10 +8286,9 @@ fn persisted_transition_version_with_gate(
             "remote tier returned a nil object version ID",
         )),
         Ok(_) => Ok((Some(remote_version.to_string()), rustfs_filemeta::TransitionVersionState::Exact)),
-        Err(_) if !remote_version_state_writer_enabled => Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "opaque remote tier versions require the operator-attested live fleet capability gate",
-        )),
+        Err(_) if !remote_version_state_writer_enabled => {
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, OPAQUE_REMOTE_VERSION_GATE_CLOSED))
+        }
         Err(_) if remote_version == "null" => {
             Ok((Some(remote_version.to_string()), rustfs_filemeta::TransitionVersionState::SuspendedNull))
         }
@@ -8518,8 +8532,9 @@ mod transition_upload_completion_tests {
 #[cfg(test)]
 mod transition_version_id_tests {
     use super::{
-        TransitionUploadCandidate, persisted_transition_version, persisted_transition_version_with_gate,
-        transaction_fencing_fleet_proof_matches_for, transaction_fencing_gate_requested_for,
+        OPAQUE_REMOTE_VERSION_GATE_CLOSED, TransitionUploadCandidate, check_opaque_remote_version_gate_before_upload,
+        persisted_transition_version, persisted_transition_version_with_gate, transaction_fencing_fleet_proof_matches_for,
+        transaction_fencing_gate_requested_for,
     };
     use rustfs_filemeta::TransitionVersionState;
     use uuid::Uuid;
@@ -8633,6 +8648,18 @@ mod transition_version_id_tests {
             persisted_transition_version_with_gate("", true).expect("empty remote version identifies an unversioned tier"),
             (None, TransitionVersionState::KnownDisabled)
         );
+    }
+
+    #[test]
+    fn opaque_version_tier_is_refused_before_upload_only_while_the_gate_is_closed() {
+        let err = check_opaque_remote_version_gate_before_upload(true, false)
+            .expect_err("an opaque-version tier must not upload while the fleet gate is closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(err.to_string(), OPAQUE_REMOTE_VERSION_GATE_CLOSED);
+        for (opaque, gate_open) in [(true, true), (false, false), (false, true)] {
+            check_opaque_remote_version_gate_before_upload(opaque, gate_open)
+                .unwrap_or_else(|err| panic!("opaque={opaque} gate_open={gate_open} must proceed to upload: {err}"));
+        }
     }
 }
 
@@ -11089,6 +11116,20 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             return Err(Error::PreconditionFailed);
         }
 
+        // A metadata-only writer that derived its change from an earlier read (the backup status stamp)
+        // names the ETag it read; checked under the write lock so an overwrite in between is not stamped.
+        if let Some(expected) = opts
+            .http_preconditions
+            .as_ref()
+            .and_then(|preconditions| preconditions.if_match_value())
+        {
+            let expected = rustfs_utils::path::trim_etag(expected);
+            let current = obj_info.etag.as_deref().map(rustfs_utils::path::trim_etag);
+            if expected != "*" && current.as_deref() != Some(expected.as_str()) {
+                return Err(Error::PreconditionFailed);
+            }
+        }
+
         check_object_lock_retention_update(bucket, object, &obj_info, opts)?;
 
         if let Some(expected_incarnation_id) = opts.expected_bucket_incarnation_id {
@@ -11161,6 +11202,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 return Err(Error::other(format!("remote tier error: {err}")));
             }
         };
+        // Advisory: the gate is re-checked authoritatively after the upload, since the proof can lapse meanwhile.
+        check_opaque_remote_version_gate_before_upload(
+            tgt_client.returns_opaque_remote_versions(),
+            remote_version_state_writer_fleet_proof().is_some(),
+        )?;
 
         // Acquire write-lock early; hold for the whole transition operation scope
         // if !opts.no_lock {
@@ -11255,6 +11301,18 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // material to the remote provider.
         transition_meta.retain(|key, _| !rustfs_utils::http::is_replication_stripped_encryption_key(key));
         transition_meta.insert("name".to_string(), object.to_string());
+        rustfs_utils::http::metadata_compat::insert_str(
+            &mut transition_meta,
+            crate::services::tier::warm_backend::TRANSITION_SOURCE_BUCKET_SUFFIX,
+            bucket.to_string(),
+        );
+        if let Some(version_id) = oi.version_id.filter(|version_id| !version_id.is_nil()) {
+            rustfs_utils::http::metadata_compat::insert_str(
+                &mut transition_meta,
+                crate::services::tier::warm_backend::TRANSITION_SOURCE_VERSION_ID_SUFFIX,
+                version_id.to_string(),
+            );
+        }
         rustfs_utils::http::metadata_compat::insert_str(
             &mut transition_meta,
             rustfs_utils::http::metadata_compat::SUFFIX_TRANSITION_TRANSACTION_ID,
@@ -14990,6 +15048,57 @@ mod metadata_mutation_generation_tests {
             .await
             .expect("the queued null-version snapshot must match the storage reread");
         assert_eq!(completed.replication_status_internal.as_deref(), Some("arn:test=COMPLETED;"));
+    }
+
+    #[tokio::test]
+    async fn put_object_metadata_if_match_rejects_a_changed_etag_and_accepts_the_current_one() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "metadata-if-match";
+        for disk in &disk_stores {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+        let object = "guarded.txt";
+        let mut reader = PutObjReader::from_vec(b"first".to_vec());
+        let first = set_disks
+            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+            .await
+            .expect("first write");
+        let first_etag = first.etag.clone().expect("the written object has an ETag");
+
+        let stamp = |etag: &str| ObjectOptions {
+            eval_metadata: Some(HashMap::from([("x-amz-meta-stamp".to_string(), "yes".to_string())])),
+            http_preconditions: Some(HTTPPreconditions {
+                if_match: Some(format!("\"{etag}\"")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut reader = PutObjReader::from_vec(b"second, different".to_vec());
+        set_disks
+            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+            .await
+            .expect("overwrite");
+        let stale = set_disks.put_object_metadata(bucket, object, &stamp(&first_etag)).await;
+        assert!(
+            matches!(stale, Err(Error::PreconditionFailed)),
+            "a stale ETag must not be stamped: {stale:?}"
+        );
+        let untouched = set_disks
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect("read after the rejected stamp");
+        assert!(
+            !untouched.user_defined.contains_key("x-amz-meta-stamp"),
+            "the rejected stamp left no trace"
+        );
+
+        let current_etag = untouched.etag.clone().expect("the overwritten object has an ETag");
+        let stamped = set_disks
+            .put_object_metadata(bucket, object, &stamp(&current_etag))
+            .await
+            .expect("the current ETag is accepted");
+        assert_eq!(stamped.user_defined.get("x-amz-meta-stamp").map(String::as_str), Some("yes"));
     }
 
     #[tokio::test]

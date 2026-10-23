@@ -34,7 +34,7 @@ mod kms_contract;
 mod route_registration_test;
 
 use handlers::{
-    account, audit, batch_job, bucket_meta, bucket_recovery, cluster_snapshot, config_admin, diagnostics,
+    account, audit, backup, batch_job, bucket_meta, bucket_recovery, cluster_snapshot, config_admin, diagnostics,
     durability as durability_handler, extensions, gateway_key_inventory, heal, health, idp_compat, ilm_transition,
     inspect_archive, integrity, kms, mfa, module_switch, object_data_cache, object_zip_download, oidc, on_demand_migration,
     plugins_catalog, plugins_instances, pools, profile_admin, quota as quota_handler, rebalance,
@@ -75,6 +75,7 @@ fn register_admin_routes(r: &mut S3Router<AdminOperation>) -> std::io::Result<()
     heal::register_heal_route(r)?;
 
     tier::register_tier_route(r)?;
+    backup::register_backup_route(r)?;
 
     quota_handler::register_quota_route(r)?;
     durability_handler::register_durability_route(r)?;

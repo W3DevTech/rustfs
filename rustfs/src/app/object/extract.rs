@@ -701,6 +701,7 @@ async fn complete_extract_member_post_commit(
     backfilled_old_current_size: Option<OldCurrentSize>,
 ) -> ExtractCommitSuccess {
     let extract_versioned = opts.versioned;
+    crate::app::backup_hint::notify_object_changed(&context.bucket, &key);
     let post_commit_error = match quota_accounting_object_size(&obj_info, context.quota_enabled) {
         Ok(committed_size) => {
             match previous_current_size_from_backfill(backfilled_old_current_size) {

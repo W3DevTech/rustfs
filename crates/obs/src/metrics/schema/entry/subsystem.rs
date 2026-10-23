@@ -54,6 +54,7 @@ pub enum MetricSubsystem {
     Scanner,
     Compression,
     OnDemandMigration,
+    BackupGdrive,
 
     // Custom paths
     Custom(String),
@@ -99,6 +100,7 @@ impl MetricSubsystem {
             Self::Scanner => "/scanner",
             Self::Compression => "/compression",
             Self::OnDemandMigration => "/on-demand-migration",
+            Self::BackupGdrive => "/backup-gdrive",
 
             // Custom paths
             Self::Custom(path) => path,
@@ -149,6 +151,7 @@ impl MetricSubsystem {
             "/scanner" => Self::Scanner,
             "/compression" => Self::Compression,
             "/on-demand-migration" => Self::OnDemandMigration,
+            "/backup-gdrive" => Self::BackupGdrive,
 
             // Treat other paths as custom subsystems
             _ => Self::Custom(path.to_string()),
@@ -212,6 +215,7 @@ pub mod subsystems {
     pub const SCANNER: MetricSubsystem = MetricSubsystem::Scanner;
     pub const COMPRESSION: MetricSubsystem = MetricSubsystem::Compression;
     pub const ON_DEMAND_MIGRATION: MetricSubsystem = MetricSubsystem::OnDemandMigration;
+    pub const BACKUP_GDRIVE: MetricSubsystem = MetricSubsystem::BackupGdrive;
 }
 
 #[cfg(test)]
@@ -228,6 +232,8 @@ mod tests {
         assert_eq!(MetricSubsystem::ClusterHealth.as_str(), "cluster_health");
         assert_eq!(MetricSubsystem::OnDemandMigration.as_str(), "on_demand_migration");
         assert_eq!(MetricSubsystem::from_path("/on-demand-migration"), MetricSubsystem::OnDemandMigration);
+        assert_eq!(MetricSubsystem::BackupGdrive.as_str(), "backup_gdrive");
+        assert_eq!(MetricSubsystem::from_path("/backup-gdrive"), MetricSubsystem::BackupGdrive);
 
         // Test custom paths
         let custom = MetricSubsystem::new("/custom/path-test");

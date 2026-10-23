@@ -521,6 +521,15 @@ pub enum AdminAction {
     /// Read a bucket's on-demand migration configuration and status.
     #[strum(serialize = "admin:GetBucketOnDemandMigration")]
     GetBucketOnDemandMigrationAction,
+    /// Read the Google Drive backup status.
+    #[strum(serialize = "admin:BackupStatus")]
+    BackupStatusAction,
+    /// Pause, resume or trigger the Google Drive backup.
+    #[strum(serialize = "admin:BackupControl")]
+    BackupControlAction,
+    /// Restore a bucket from the Google Drive backup. Separate from control because it writes objects.
+    #[strum(serialize = "admin:BackupRestore")]
+    BackupRestoreAction,
     #[strum(serialize = "admin:GetMetrics")]
     GetMetricsAction,
     #[strum(serialize = "admin:ReplicationDiff")]
@@ -689,6 +698,9 @@ impl AdminAction {
                 | AdminAction::GetBucketTargetAction
                 | AdminAction::SetBucketOnDemandMigrationAction
                 | AdminAction::GetBucketOnDemandMigrationAction
+                | AdminAction::BackupStatusAction
+                | AdminAction::BackupControlAction
+                | AdminAction::BackupRestoreAction
                 | AdminAction::GetMetricsAction
                 | AdminAction::ReplicationDiff
                 | AdminAction::GetReplicationMetricsAction
@@ -949,6 +961,38 @@ mod tests {
         assert!(all_admin.is_match(&Action::AdminAction(set_action)));
         assert!(all_admin.is_match(&Action::AdminAction(get_action)));
         assert!(!Action::AdminAction(get_action).is_match(&Action::AdminAction(set_action)));
+    }
+
+    #[test]
+    fn test_backup_admin_actions_are_valid_and_each_is_separate() {
+        let status = AdminAction::try_from("admin:BackupStatus").expect("parse status action");
+        let control = AdminAction::try_from("admin:BackupControl").expect("parse control action");
+        let restore = AdminAction::try_from("admin:BackupRestore").expect("parse restore action");
+
+        assert_eq!(status, AdminAction::BackupStatusAction);
+        assert_eq!(control, AdminAction::BackupControlAction);
+        assert_eq!(restore, AdminAction::BackupRestoreAction);
+        assert!(status.is_valid() && control.is_valid() && restore.is_valid());
+        assert_eq!(<&str>::from(status), "admin:BackupStatus");
+        assert_eq!(<&str>::from(control), "admin:BackupControl");
+        assert_eq!(<&str>::from(restore), "admin:BackupRestore");
+
+        let all_admin = Action::AdminAction(AdminAction::AllAdminActions);
+        for action in [status, control, restore] {
+            assert!(all_admin.is_match(&Action::AdminAction(action)));
+        }
+        for (held, wanted) in [
+            (status, control),
+            (status, restore),
+            (control, restore),
+            (restore, control),
+            (restore, status),
+        ] {
+            assert!(
+                !Action::AdminAction(held).is_match(&Action::AdminAction(wanted)),
+                "{held:?} must not confer {wanted:?}"
+            );
+        }
     }
 
     #[test]

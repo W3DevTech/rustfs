@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::config::{audit, heal, notify, oidc, scanner, storageclass};
+use crate::config::{audit, backup_gdrive, heal, notify, oidc, scanner, storageclass};
 use crate::disk::{MIGRATING_META_BUCKET, RUSTFS_META_BUCKET};
 use crate::error::{Error, Result};
 use crate::object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader};
@@ -41,8 +41,8 @@ use rustfs_config::notify::{
 use rustfs_config::oidc::{IDENTITY_OPENID_KEYS, IDENTITY_OPENID_SUB_SYS, OIDC_REDIRECT_URI_DYNAMIC};
 use rustfs_config::server_config::{Config, KVS};
 use rustfs_config::{
-    COMMENT_KEY, DEFAULT_DELIMITER, ENABLE_KEY, EnableState, HEAL_KEYS, HEAL_SUB_SYS, RUSTFS_REGION, SCANNER_KEYS,
-    SCANNER_SUB_SYS,
+    BACKUP_GDRIVE_KEYS, BACKUP_GDRIVE_SUB_SYS, COMMENT_KEY, DEFAULT_DELIMITER, ENABLE_KEY, EnableState, HEAL_KEYS, HEAL_SUB_SYS,
+    RUSTFS_REGION, SCANNER_KEYS, SCANNER_SUB_SYS,
 };
 use rustfs_filemeta::FileInfo;
 use rustfs_heal_contracts::heal_channel::{HealOpts, HealScanMode};
@@ -331,6 +331,14 @@ fn heal_config_descriptor() -> ScalarConfigDescriptor {
         subsystem_key: HEAL_SUB_SYS,
         default_kvs: &heal::DEFAULT_KVS,
         valid_keys: HEAL_KEYS,
+    }
+}
+
+fn backup_gdrive_config_descriptor() -> ScalarConfigDescriptor {
+    ScalarConfigDescriptor {
+        subsystem_key: BACKUP_GDRIVE_SUB_SYS,
+        default_kvs: &backup_gdrive::DEFAULT_KVS,
+        valid_keys: BACKUP_GDRIVE_KEYS,
     }
 }
 
@@ -1301,11 +1309,12 @@ fn decode_server_config_blob(data: &[u8]) -> Result<Config> {
     let has_storage = apply_external_storage_class_map(&mut cfg, &root);
     let has_scanner = apply_external_scalar_config_map(&mut cfg, &root, scanner_config_descriptor())?;
     let has_heal = apply_external_scalar_config_map(&mut cfg, &root, heal_config_descriptor())?;
+    let has_backup_gdrive = apply_external_scalar_config_map(&mut cfg, &root, backup_gdrive_config_descriptor())?;
     let has_oidc = apply_external_oidc_map(&mut cfg, &root);
     let has_notify = apply_external_notify_map(&mut cfg, &root);
     let has_audit = apply_external_audit_map(&mut cfg, &root);
     let has_header = root.contains_key("version") || root.contains_key("region") || root.contains_key("credential");
-    if !has_storage && !has_scanner && !has_heal && !has_oidc && !has_notify && !has_audit && !has_header {
+    if !has_storage && !has_scanner && !has_heal && !has_backup_gdrive && !has_oidc && !has_notify && !has_audit && !has_header {
         return Err(Error::other("unrecognized external server config shape"));
     }
     Ok(cfg)
@@ -1967,7 +1976,11 @@ fn encode_server_config_blob(cfg: &Config, seed: Option<&[u8]>) -> Result<Vec<u8
     root.insert("storageclass".to_string(), Value::Object(sc_obj));
     root.remove("storage_class");
 
-    for descriptor in [scanner_config_descriptor(), heal_config_descriptor()] {
+    for descriptor in [
+        scanner_config_descriptor(),
+        heal_config_descriptor(),
+        backup_gdrive_config_descriptor(),
+    ] {
         let existing = normalize_scalar_section_seed(root.remove(descriptor.subsystem_key));
         let rendered = build_scalar_config_object(cfg, descriptor);
         if let Some(config_value) = sync_rendered_scalar_config_value(existing, &rendered, descriptor)? {
@@ -2034,6 +2047,8 @@ fn configs_semantically_equal(lhs: &Config, rhs: &Config) -> bool {
         && build_scalar_config_object(lhs, scanner_config_descriptor())
             == build_scalar_config_object(rhs, scanner_config_descriptor())
         && build_scalar_config_object(lhs, heal_config_descriptor()) == build_scalar_config_object(rhs, heal_config_descriptor())
+        && build_scalar_config_object(lhs, backup_gdrive_config_descriptor())
+            == build_scalar_config_object(rhs, backup_gdrive_config_descriptor())
         && build_semantic_oidc_object(lhs) == build_semantic_oidc_object(rhs)
         && build_notify_object(lhs) == build_notify_object(rhs)
         && build_audit_object(lhs) == build_audit_object(rhs)
@@ -2853,7 +2868,7 @@ mod tests {
         save_server_config, save_server_config_snapshot, save_server_config_snapshot_with_generation,
         server_config_transaction_lock_path, should_warn_ignored_scalar_section, storage_class_kvs_mut,
     };
-    use crate::config::{audit, heal, notify, oidc, scanner};
+    use crate::config::{audit, backup_gdrive, heal, notify, oidc, scanner};
     use crate::disk::{RUSTFS_META_BUCKET, endpoint::Endpoint};
     use crate::error::{Error, Result};
     use crate::layout::endpoints::SetupType;
@@ -2871,7 +2886,7 @@ mod tests {
     use rustfs_config::oidc::IDENTITY_OPENID_SUB_SYS;
     use rustfs_config::server_config::{Config, KV, KVS};
     use rustfs_config::{
-        DEFAULT_DELIMITER, ENABLE_KEY, EnableState, HEAL_BITROT_CYCLE, HEAL_SUB_SYS, MYSQL_DSN_STRING,
+        BACKUP_GDRIVE_SUB_SYS, DEFAULT_DELIMITER, ENABLE_KEY, EnableState, HEAL_BITROT_CYCLE, HEAL_SUB_SYS, MYSQL_DSN_STRING,
         MYSQL_MAX_OPEN_CONNECTIONS, MYSQL_QUEUE_DIR, MYSQL_TABLE, SCANNER_CYCLE, SCANNER_IDLE_MODE, SCANNER_KEYS, SCANNER_SPEED,
         SCANNER_SUB_SYS, SCANNER_WALKERS_PER_DISK,
     };
@@ -4407,6 +4422,49 @@ mod tests {
             };
             assert_eq!(decoded_scanner.get(key), expected, "scanner key {key} should survive roundtrip");
         }
+    }
+
+    #[test]
+    fn test_backup_gdrive_config_roundtrips_through_the_persisted_blob() {
+        let mut cfg = Config::new();
+        let kvs = cfg
+            .0
+            .entry(BACKUP_GDRIVE_SUB_SYS.to_string())
+            .or_default()
+            .entry(DEFAULT_DELIMITER.to_string())
+            .or_insert_with(|| backup_gdrive::DEFAULT_KVS.clone());
+        for (key, value) in [
+            (ENABLE_KEY, "on"),
+            ("credentials_secret", r#"{"type":"service_account"}"#),
+            ("shared_drive_id", "0Adrive"),
+            ("buckets", "photos,docs"),
+            ("workers", "8"),
+        ] {
+            kvs.insert(key.to_string(), value.to_string());
+        }
+
+        let encoded = encode_server_config_blob(&cfg, None).expect("backup_gdrive config should encode");
+        let external: Value = serde_json::from_slice(&encoded).expect("encoded config should be valid json");
+        let section = external
+            .get(BACKUP_GDRIVE_SUB_SYS)
+            .and_then(Value::as_object)
+            .expect("the changed settings are persisted");
+        assert!(section.get("reconcile_interval").is_none(), "defaults are not persisted");
+
+        let decoded = decode_server_config_blob(&encoded).expect("backup_gdrive config should decode");
+        let kvs = decoded
+            .get_value(BACKUP_GDRIVE_SUB_SYS, DEFAULT_DELIMITER)
+            .expect("decoded backup_gdrive config should exist");
+        assert_eq!(kvs.get(ENABLE_KEY), "on");
+        assert_eq!(kvs.get("credentials_secret"), r#"{"type":"service_account"}"#);
+        assert_eq!(kvs.get("shared_drive_id"), "0Adrive");
+        assert_eq!(kvs.get("buckets"), "photos,docs");
+        assert_eq!(kvs.get("workers"), "8");
+        assert_eq!(kvs.get("qps"), "10", "unset keys keep their defaults");
+        assert!(
+            !configs_semantically_equal(&Config::new(), &decoded),
+            "a backup_gdrive change must count as a config change"
+        );
     }
 
     #[test]

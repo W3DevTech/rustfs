@@ -57,8 +57,9 @@ name = "swift_object_integration_test"
 required-features = ["swift"]
 
 [features]
-default = ["ftps", "webdav", "gcs"]
+default = ["ftps", "webdav", "gcs", "gdrive"]
 gcs = ["rustfs-ecstore/gcs", "dep:google-cloud-auth"]
+gdrive = ["rustfs-ecstore/gdrive", "dep:rustfs-backup"]
 metrics-gpu = ["rustfs-obs/gpu"]
 ftps = ["rustfs-protocols/ftps"]
 swift = ["rustfs-protocols/swift"]
@@ -67,7 +68,7 @@ sftp = ["rustfs-protocols/sftp"]
 license = []
 io-scheduler-debug = []  # Enable debug information in I/O scheduler
 tracing-chunk-debug = []  # Enable per-chunk tracing in data plane (high noise, for debugging only)
-full = ["metrics-gpu", "ftps", "swift", "webdav", "sftp", "pyroscope", "gcs"]
+full = ["metrics-gpu", "ftps", "swift", "webdav", "sftp", "pyroscope", "gcs", "gdrive"]
 e2e-test-hooks = ["rustfs-ecstore/e2e-test-hooks"]
 # Shortens Connect credentials only in debug E2E builds.
 connect-e2e-short-credentials = []
@@ -231,6 +232,7 @@ hotpath.workspace = true
 # RustFS Internal Crates
 rustfs-heal = { workspace = true }
 rustfs-audit = { workspace = true }
+rustfs-backup = { workspace = true, optional = true }
 rustfs-common = { workspace = true }
 rustfs-heal-contracts = { workspace = true }
 rustfs-scanner-metrics = { workspace = true }

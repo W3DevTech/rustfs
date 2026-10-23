@@ -216,6 +216,14 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::PUT, "/v3/tier"),
         admin_route_sample(Method::POST, "/v3/tier/{tiername}", "/v3/tier/HOT"),
         admin_route(Method::POST, "/v3/tier/clear"),
+        admin_route(Method::PUT, "/v3/backup/lifecycle"),
+        admin_route(Method::GET, "/v3/backup/status"),
+        admin_route(Method::POST, "/v3/backup/reconcile"),
+        admin_route(Method::POST, "/v3/backup/pause"),
+        admin_route(Method::POST, "/v3/backup/resume"),
+        admin_route(Method::POST, "/v3/backup/restore"),
+        admin_route(Method::POST, "/v3/backup/restore/cancel"),
+        admin_route(Method::GET, "/v3/backup/restore/status"),
         admin_route(Method::GET, "/v3/ilm/expiry/status"),
         admin_route(Method::GET, "/v3/ilm/recovery/records"),
         admin_route_sample(
@@ -1379,6 +1387,14 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::GET, &admin_path("/v3/tier"));
     assert_route(&router, Method::GET, &admin_path("/v3/tier/HOT"));
     assert_route(&router, Method::POST, &admin_path("/v3/tier/clear"));
+    assert_route(&router, Method::PUT, &admin_path("/v3/backup/lifecycle"));
+    assert_route(&router, Method::GET, &admin_path("/v3/backup/status"));
+    assert_route(&router, Method::POST, &admin_path("/v3/backup/reconcile"));
+    assert_route(&router, Method::POST, &admin_path("/v3/backup/pause"));
+    assert_route(&router, Method::POST, &admin_path("/v3/backup/resume"));
+    assert_route(&router, Method::POST, &admin_path("/v3/backup/restore"));
+    assert_route(&router, Method::POST, &admin_path("/v3/backup/restore/cancel"));
+    assert_route(&router, Method::GET, &admin_path("/v3/backup/restore/status"));
     assert_route(&router, Method::PUT, &admin_path("/v3/set-bucket-quota"));
     assert_route(&router, Method::GET, &admin_path("/v3/get-bucket-quota"));
     assert_route(&router, Method::PUT, &admin_path("/v3/quota/test-bucket"));

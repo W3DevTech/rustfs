@@ -60,6 +60,8 @@ pub enum TierType {
     Azure,
     #[serde(rename = "gcs", alias = "GCS")]
     GCS,
+    #[serde(rename = "gdrive", alias = "GDrive")]
+    GDrive,
     #[serde(rename = "r2")]
     R2,
 }
@@ -94,6 +96,9 @@ impl Display for TierType {
             TierType::GCS => {
                 write!(f, "GCS")
             }
+            TierType::GDrive => {
+                write!(f, "GDrive")
+            }
             TierType::R2 => {
                 write!(f, "R2")
             }
@@ -116,6 +121,7 @@ impl TierType {
             "Huaweicloud" => TierType::Huaweicloud,
             "Azure" => TierType::Azure,
             "GCS" => TierType::GCS,
+            "GDrive" => TierType::GDrive,
             "R2" => TierType::R2,
             _ => TierType::Unsupported,
         }
@@ -132,6 +138,7 @@ impl TierType {
             TierType::Huaweicloud => "huaweicloud".to_string(),
             TierType::Azure => "azure".to_string(),
             TierType::GCS => "gcs".to_string(),
+            TierType::GDrive => "gdrive".to_string(),
             TierType::R2 => "r2".to_string(),
             _ => "unsupported".to_string(),
         }
@@ -163,6 +170,8 @@ pub struct TierConfig {
     pub azure: Option<TierAzure>,
     #[serde(rename = "gcs", alias = "GCS", skip_serializing_if = "Option::is_none")]
     pub gcs: Option<TierGCS>,
+    #[serde(rename = "gdrive", alias = "GDrive", skip_serializing_if = "Option::is_none")]
+    pub gdrive: Option<TierGDrive>,
     #[serde(rename = "r2", skip_serializing_if = "Option::is_none")]
     pub r2: Option<TierR2>,
     #[serde(rename = "rustfs", skip_serializing_if = "Option::is_none")]
@@ -246,6 +255,12 @@ impl TierConfig {
                     backend
                 });
             }
+            TierType::GDrive => {
+                redacted.gdrive = self.gdrive.clone().map(|mut backend| {
+                    backend.creds = TIER_CREDENTIAL_REDACTED.to_string();
+                    backend
+                });
+            }
             TierType::R2 => {
                 redacted.r2 = self.r2.clone().map(|mut backend| {
                     backend.secret_key = TIER_CREDENTIAL_REDACTED.to_string();
@@ -269,6 +284,7 @@ impl TierConfig {
             huaweicloud: self.huaweicloud.clone(),
             azure: self.azure.clone(),
             gcs: self.gcs.clone(),
+            gdrive: self.gdrive.clone(),
             r2: self.r2.clone(),
             rustfs: self.rustfs.clone(),
             minio: self.minio.clone(),
@@ -370,6 +386,7 @@ impl std::fmt::Debug for TierConfig {
             .field("huaweicloud", &redacted.huaweicloud)
             .field("azure", &redacted.azure)
             .field("gcs", &redacted.gcs)
+            .field("gdrive", &redacted.gdrive)
             .field("r2", &redacted.r2)
             .field("rustfs", &redacted.rustfs)
             .field("minio", &redacted.minio)
@@ -729,6 +746,45 @@ pub struct TierGCS {
     pub storage_class: String,
 }
 
+/// Whether `id` is shaped like a Drive file or Shared Drive ID: Drive uses URL-safe
+/// alphanumeric IDs, so anything else cannot name a Drive item.
+pub(crate) fn is_drive_id(id: &str) -> bool {
+    const MAX_DRIVE_ID_BYTES: usize = 128;
+    !id.is_empty() && id.len() <= MAX_DRIVE_ID_BYTES && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Google Drive tier. The service account must be a member of the Shared Drive.
+///
+/// Objects land under `<folder_id or shared drive root>/tier/<tier name>/<prefix segments>/`.
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct TierGDrive {
+    #[serde(alias = "Name")]
+    pub name: String,
+    /// Service account key JSON.
+    #[serde(rename = "creds", alias = "Creds")]
+    pub creds: String,
+    #[serde(rename = "sharedDriveId", alias = "SharedDriveId")]
+    pub shared_drive_id: String,
+    /// Optional folder inside the Shared Drive; empty means the Shared Drive root.
+    #[serde(rename = "folderId", alias = "FolderId")]
+    pub folder_id: String,
+    #[serde(alias = "Prefix")]
+    pub prefix: String,
+}
+
+impl std::fmt::Debug for TierGDrive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TierGDrive")
+            .field("name", &self.name)
+            .field("creds", &TIER_CREDENTIAL_REDACTED)
+            .field("shared_drive_id", &self.shared_drive_id)
+            .field("folder_id", &self.folder_id)
+            .field("prefix", &self.prefix)
+            .finish()
+    }
+}
+
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
 #[serde(default)]
 pub struct TierR2 {
@@ -1035,6 +1091,18 @@ mod tests {
                 vec!["gcs-private-key-bytes"],
             ),
             (
+                "gdrive",
+                TierConfig {
+                    tier_type: TierType::GDrive,
+                    gdrive: Some(TierGDrive {
+                        creds: r#"{"type":"service_account","private_key":"gdrive-private-key-bytes"}"#.to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                vec!["gdrive-private-key-bytes"],
+            ),
+            (
                 "azure",
                 TierConfig {
                     tier_type: TierType::Azure,
@@ -1065,6 +1133,45 @@ mod tests {
                 assert!(!debug.contains(secret), "{provider} Debug output exposed credential bytes");
             }
         }
+    }
+
+    #[test]
+    fn gdrive_type_and_payload_round_trip_through_serde() {
+        let lower: TierType = serde_json::from_str(r#""gdrive""#).expect("lowercase gdrive wire value should decode");
+        let mixed: TierType = serde_json::from_str(r#""GDrive""#).expect("mixed-case GDrive wire value should decode");
+        assert_eq!(lower, TierType::GDrive);
+        assert_eq!(mixed, TierType::GDrive);
+        assert_eq!(serde_json::to_string(&lower).expect("GDrive type should encode"), r#""gdrive""#);
+        assert_eq!(TierType::new("GDrive"), TierType::GDrive);
+        assert_eq!(TierType::GDrive.as_lowercase(), "gdrive");
+        assert_eq!(TierType::GDrive.to_string(), "GDrive");
+
+        let config: TierConfig = serde_json::from_str(
+            r#"{"type":"gdrive","Name":"COLD-DRIVE","gdrive":{"creds":"{}","sharedDriveId":"0Aabc","folderId":"1fold","prefix":"p/q"}}"#,
+        )
+        .expect("a GDrive tier config should decode");
+        let gdrive = config.gdrive.as_ref().expect("GDrive payload should be present");
+        assert_eq!(gdrive.shared_drive_id, "0Aabc");
+        assert_eq!(gdrive.folder_id, "1fold");
+        assert_eq!(gdrive.prefix, "p/q");
+
+        let encoded = serde_json::to_value(config.clone_with_credentials()).expect("GDrive config should encode");
+        assert_eq!(encoded["gdrive"]["sharedDriveId"], "0Aabc");
+        assert_eq!(encoded["gdrive"]["creds"], "{}");
+        assert!(
+            serde_json::to_value(TierConfig::default())
+                .expect("default config should encode")
+                .get("gdrive")
+                .is_none(),
+            "configs without a Drive payload must stay readable by older nodes"
+        );
+    }
+
+    #[test]
+    fn configs_written_before_gdrive_decode_without_a_drive_payload() {
+        let config: TierConfig =
+            serde_json::from_str(r#"{"type":"s3","Name":"OLD","s3":{"bucket":"b"}}"#).expect("a pre-GDrive config should decode");
+        assert!(config.gdrive.is_none());
     }
 
     #[test]

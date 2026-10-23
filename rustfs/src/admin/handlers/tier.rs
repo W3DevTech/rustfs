@@ -22,7 +22,10 @@ use crate::admin::storage_api::tier::{
     TierConfigUpdateError, TierCreds, TierType,
 };
 use crate::{
-    admin::runtime_sources::{current_daily_tier_stats, current_notification_system, current_tier_config_handle},
+    admin::runtime_sources::{
+        DefaultBucketUsecase, TIER_TTL_RULE_ID, TierTtlRuleOutcome, app_context_from_req, current_daily_tier_stats,
+        current_notification_system, current_tier_config_handle,
+    },
     admin::{
         auth::authorize_admin_request,
         router::{AdminOperation, Operation, S3Router},
@@ -142,6 +145,12 @@ fn normalize_add_tier_payload_name(config: &mut TierConfig) -> S3Result<()> {
                 .gcs
                 .as_ref()
                 .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidRequest, "missing GCS configuration"))?;
+        }
+        TierType::GDrive => {
+            let _ = config
+                .gdrive
+                .as_ref()
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidRequest, "missing GDrive configuration"))?;
         }
         TierType::R2 => {
             config.name = config
@@ -301,6 +310,12 @@ pub fn register_tier_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
         Method::POST,
         format!("{}{}", ADMIN_PREFIX, "/v3/tier/clear").as_str(),
         AdminOperation(&ClearTier {}),
+    )?;
+
+    r.insert(
+        Method::PUT,
+        format!("{}{}", ADMIN_PREFIX, "/v3/backup/lifecycle").as_str(),
+        AdminOperation(&PutTierTtlLifecycle {}),
     )?;
 
     Ok(())
@@ -1153,6 +1168,117 @@ impl Operation for ClearTier {
     }
 }
 
+/// Days after which `PUT /v3/backup/lifecycle` transitions objects when `days` is omitted.
+const DEFAULT_TIER_TTL_DAYS: u32 = 90;
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct TierTtlQuery {
+    bucket: Option<String>,
+    tier: Option<String>,
+    days: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TierTtlRequest {
+    bucket: String,
+    tier: String,
+    days: u32,
+}
+
+fn parse_tier_ttl_query(uri: &Uri) -> S3Result<TierTtlRequest> {
+    let query: TierTtlQuery = match uri.query() {
+        Some(query) => from_bytes(query.as_bytes()).map_err(|_| s3_error!(InvalidArgument, "failed to decode query"))?,
+        None => TierTtlQuery::default(),
+    };
+    let required = |value: Option<String>, name: &str| -> S3Result<String> {
+        value
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidArgument, format!("{name} is required")))
+    };
+    let days = match query.days.as_deref().map(str::trim) {
+        None | Some("") => DEFAULT_TIER_TTL_DAYS,
+        Some(days) => days
+            .parse::<u32>()
+            .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "days must be a positive integer"))?,
+    };
+    Ok(TierTtlRequest {
+        bucket: required(query.bucket, "bucket")?,
+        tier: required(query.tier, "tier")?,
+        days,
+    })
+}
+
+#[derive(serde::Serialize)]
+struct TierTtlBody<'a> {
+    bucket: &'a str,
+    tier: &'a str,
+    days: u32,
+    #[serde(rename = "ruleId")]
+    rule_id: &'static str,
+    result: &'static str,
+}
+
+/// `PUT /v3/backup/lifecycle?bucket=&tier=&days=90`: idempotently install the whole-bucket
+/// `Transition{days, tier}` rule `rustfs-gdrive-ttl` into the bucket lifecycle configuration.
+pub struct PutTierTtlLifecycle {}
+
+#[async_trait::async_trait]
+impl Operation for PutTierTtlLifecycle {
+    async fn call(&self, req: S3Request<Body>, _params: Params<'_, '_>) -> S3Result<S3Response<(StatusCode, Body)>> {
+        if req.credentials.is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
+
+        authorize_admin_request(&req, vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
+
+        let request = parse_tier_ttl_query(&req.uri)?;
+
+        let tier_config_mgr_handle = current_tier_config_handle();
+        let (tier_type, tier_exists) = tier_config_mgr_handle.read().await.is_tier_name_in_use(&request.tier);
+        if !tier_exists {
+            return Err(S3Error::with_message(S3ErrorCode::Custom("TierNotFound".into()), "tier not found"));
+        }
+        if tier_type != TierType::GDrive {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidArgument,
+                "the TTL lifecycle helper only manages Google Drive tiers",
+            ));
+        }
+
+        let outcome = DefaultBucketUsecase::with_context(app_context_from_req(&req))
+            .execute_ensure_tier_ttl_rule(&request.bucket, &request.tier, request.days)
+            .await?;
+        let result_label = match outcome {
+            TierTtlRuleOutcome::Applied => "applied",
+            TierTtlRuleOutcome::Unchanged => "unchanged",
+        };
+        debug!(
+            event = EVENT_ADMIN_TIER_STATE,
+            component = LOG_COMPONENT_ADMIN,
+            subsystem = LOG_SUBSYSTEM_TIER,
+            action = "put_tier_ttl_lifecycle",
+            result = result_label,
+            bucket = %request.bucket,
+            tier_name = %request.tier,
+            "admin tier state"
+        );
+
+        let body = serde_json::to_vec(&TierTtlBody {
+            bucket: &request.bucket,
+            tier: &request.tier,
+            days: request.days,
+            rule_id: TIER_TTL_RULE_ID,
+            result: result_label,
+        })
+        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("marshal lifecycle result err {e}")))?;
+
+        let mut header = HeaderMap::new();
+        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
+        Ok(S3Response::with_headers((StatusCode::OK, Body::from(body)), header))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1833,5 +1959,91 @@ mod tests {
             add_tier.contains("normalize_add_tier_payload_name(&mut args)?;"),
             "AddTier must preserve canonical top-level provider names through the tested boundary helper"
         );
+    }
+
+    fn uri(query: &str) -> Uri {
+        format!("/rustfs/admin/v3/backup/lifecycle{query}")
+            .parse()
+            .expect("test URI should parse")
+    }
+
+    #[test]
+    fn tier_ttl_query_defaults_to_ninety_days_and_trims_values() {
+        assert_eq!(
+            parse_tier_ttl_query(&uri("?bucket=photos&tier=COLD-DRIVE")).expect("minimal query"),
+            TierTtlRequest {
+                bucket: "photos".to_string(),
+                tier: "COLD-DRIVE".to_string(),
+                days: 90,
+            }
+        );
+        assert_eq!(
+            parse_tier_ttl_query(&uri("?bucket=%20photos&tier=COLD-DRIVE&days=30")).expect("explicit days"),
+            TierTtlRequest {
+                bucket: "photos".to_string(),
+                tier: "COLD-DRIVE".to_string(),
+                days: 30,
+            }
+        );
+        assert_eq!(parse_tier_ttl_query(&uri("?bucket=b&tier=T&days=")).expect("blank days").days, 90);
+    }
+
+    #[test]
+    fn tier_ttl_query_rejects_missing_and_malformed_values() {
+        for query in [
+            "",
+            "?tier=COLD-DRIVE",
+            "?bucket=photos",
+            "?bucket=&tier=COLD-DRIVE",
+            "?bucket=photos&tier=%20",
+            "?bucket=photos&tier=COLD-DRIVE&days=abc",
+            "?bucket=photos&tier=COLD-DRIVE&days=-5",
+            "?bucket=photos&tier=COLD-DRIVE&days=1.5",
+        ] {
+            let err = parse_tier_ttl_query(&uri(query)).expect_err("an incomplete or malformed query must be refused");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tier_ttl_lifecycle_requires_credentials_and_the_tier_admin_action() {
+        assert_missing_credentials(
+            &PutTierTtlLifecycle {},
+            Method::PUT,
+            "/rustfs/admin/v3/backup/lifecycle?bucket=b&tier=T",
+            "authentication required",
+        )
+        .await;
+
+        let production = include_str!("tier.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source must precede tests");
+        let block = source_block(production, "impl Operation for PutTierTtlLifecycle");
+        assert_shared_gate_wiring(block, "PutTierTtlLifecycle", &["SetTierAction"], false);
+    }
+
+    #[test]
+    fn gdrive_tier_payloads_keep_their_name_and_credentials_through_add_and_edit() {
+        let mut config = TierConfig {
+            tier_type: TierType::GDrive,
+            name: "COLD-DRIVE".to_string(),
+            ..Default::default()
+        };
+        let err = normalize_add_tier_payload_name(&mut config).expect_err("a Drive tier without a payload is refused");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+        config.gdrive = Some(Default::default());
+        normalize_add_tier_payload_name(&mut config).expect("a Drive payload is accepted");
+        assert_eq!(config.name, "COLD-DRIVE", "the top-level name is preserved for Drive tiers");
+
+        // EditTier rotates the service account through the madmin `creds` field (base64 bytes).
+        let service_account = r#"{"type":"service_account","client_email":"rotated@project.iam"}"#;
+        let body = serde_json::json!({
+            "creds": base64_simd::STANDARD.encode_to_string(service_account.as_bytes()),
+        });
+        let creds: TierCreds = serde_json::from_value(body).expect("the EditTier body decodes");
+        assert_eq!(creds.creds_json, service_account.as_bytes());
+        assert!(creds.access_key.is_empty() && creds.secret_key.is_empty());
     }
 }

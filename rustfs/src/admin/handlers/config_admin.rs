@@ -63,7 +63,13 @@ use rustfs_config::oidc::{
 };
 use rustfs_config::server_config::{Config as ServerConfig, DEFAULT_KVS, KV, KVS};
 use rustfs_config::{
-    BASE_DSN_STRING, COMMENT_KEY, DEFAULT_DELIMITER, ENABLE_KEY, ENV_PREFIX, ENV_SCANNER_ALERT_EXCESS_FOLDERS,
+    BACKUP_GDRIVE_BUCKETS, BACKUP_GDRIVE_CREDENTIALS_SECRET, BACKUP_GDRIVE_DELETE_RETENTION_DAYS, BACKUP_GDRIVE_GC_INTERVAL,
+    BACKUP_GDRIVE_MAX_DAILY_UPLOAD_BYTES, BACKUP_GDRIVE_QPS, BACKUP_GDRIVE_RECONCILE_INTERVAL, BACKUP_GDRIVE_ROOT_FOLDER_ID,
+    BACKUP_GDRIVE_SHARED_DRIVE_ID, BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_WORKERS, BASE_DSN_STRING, COMMENT_KEY, DEFAULT_DELIMITER,
+    ENABLE_KEY, ENV_BACKUP_GDRIVE_BUCKETS, ENV_BACKUP_GDRIVE_CREDENTIALS_SECRET, ENV_BACKUP_GDRIVE_DELETE_RETENTION_DAYS,
+    ENV_BACKUP_GDRIVE_ENABLE, ENV_BACKUP_GDRIVE_GC_INTERVAL_SECS, ENV_BACKUP_GDRIVE_MAX_DAILY_UPLOAD_BYTES,
+    ENV_BACKUP_GDRIVE_QPS, ENV_BACKUP_GDRIVE_RECONCILE_INTERVAL_SECS, ENV_BACKUP_GDRIVE_ROOT_FOLDER_ID,
+    ENV_BACKUP_GDRIVE_SHARED_DRIVE_ID, ENV_BACKUP_GDRIVE_WORKERS, ENV_PREFIX, ENV_SCANNER_ALERT_EXCESS_FOLDERS,
     ENV_SCANNER_ALERT_EXCESS_VERSION_SIZE, ENV_SCANNER_ALERT_EXCESS_VERSIONS, ENV_SCANNER_BITROT_CYCLE_SECS,
     ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS, ENV_SCANNER_CYCLE, ENV_SCANNER_CYCLE_MAX_DIRECTORIES,
     ENV_SCANNER_CYCLE_MAX_DURATION_SECS, ENV_SCANNER_CYCLE_MAX_OBJECTS, ENV_SCANNER_DELAY,
@@ -339,6 +345,75 @@ const HEAL_HELP_KEYS: &[HelpKeyMetadata] = &[HelpKeyMetadata {
     optional: true,
 }];
 
+const BACKUP_GDRIVE_HELP_KEYS: &[HelpKeyMetadata] = &[
+    HelpKeyMetadata {
+        key: ENABLE_KEY,
+        type_name: "on|off",
+        description: "enable the Google Drive backup service; applied at server start",
+        optional: true,
+    },
+    HelpKeyMetadata {
+        key: BACKUP_GDRIVE_CREDENTIALS_SECRET,
+        type_name: "string",
+        description: "service-account JSON key of a Shared Drive member with the Content manager role; redacted in config reads",
+        optional: true,
+    },
+    HelpKeyMetadata {
+        key: BACKUP_GDRIVE_SHARED_DRIVE_ID,
+        type_name: "string",
+        description: "Shared Drive that receives the backup",
+        optional: false,
+    },
+    HelpKeyMetadata {
+        key: BACKUP_GDRIVE_ROOT_FOLDER_ID,
+        type_name: "string",
+        description: "optional folder inside the Shared Drive; defaults to the Shared Drive root",
+        optional: true,
+    },
+    HelpKeyMetadata {
+        key: BACKUP_GDRIVE_BUCKETS,
+        type_name: "*|list",
+        description: "buckets to back up: '*' or a comma-separated list of bucket names",
+        optional: true,
+    },
+    HelpKeyMetadata {
+        key: BACKUP_GDRIVE_RECONCILE_INTERVAL,
+        type_name: "seconds",
+        description: "seconds between reconcile passes, at least 60",
+        optional: true,
+    },
+    HelpKeyMetadata {
+        key: BACKUP_GDRIVE_GC_INTERVAL,
+        type_name: "seconds",
+        description: "seconds between delete sweeps that trash the backup copies of deleted objects, at least 3600",
+        optional: true,
+    },
+    HelpKeyMetadata {
+        key: BACKUP_GDRIVE_DELETE_RETENTION_DAYS,
+        type_name: "days",
+        description: "days a deleted object's backup copy is retained",
+        optional: true,
+    },
+    HelpKeyMetadata {
+        key: BACKUP_GDRIVE_MAX_DAILY_UPLOAD_BYTES,
+        type_name: "bytes",
+        description: "bytes uploaded per 24 hours at most; keep below Drive's 750 GB daily cap",
+        optional: true,
+    },
+    HelpKeyMetadata {
+        key: BACKUP_GDRIVE_WORKERS,
+        type_name: "number",
+        description: "concurrent uploads, 1 to 64",
+        optional: true,
+    },
+    HelpKeyMetadata {
+        key: BACKUP_GDRIVE_QPS,
+        type_name: "number",
+        description: "Google Drive API requests per second, 1 to 1000",
+        optional: true,
+    },
+];
+
 const OIDC_HELP_KEYS: &[HelpKeyMetadata] = &[
     HelpKeyMetadata {
         key: OIDC_CONFIG_URL,
@@ -603,6 +678,12 @@ const HELP_SUBSYSTEMS: &[HelpSubSystemMetadata] = &[
         description: "configure heal and scanner-driven bitrot behavior",
         multiple_targets: false,
         keys: HEAL_HELP_KEYS,
+    },
+    HelpSubSystemMetadata {
+        key: BACKUP_GDRIVE_SUB_SYS,
+        description: "back up objects to a Google Drive Shared Drive; applied at server start",
+        multiple_targets: false,
+        keys: BACKUP_GDRIVE_HELP_KEYS,
     },
     HelpSubSystemMetadata {
         key: IDENTITY_OPENID_SUB_SYS,
@@ -1647,6 +1728,17 @@ fn env_help_key(sub_system: &str, key: &str) -> String {
         (SCANNER_SUB_SYS, SCANNER_ALERT_EXCESS_VERSION_SIZE) => ENV_SCANNER_ALERT_EXCESS_VERSION_SIZE.to_string(),
         (SCANNER_SUB_SYS, SCANNER_ALERT_EXCESS_FOLDERS) => ENV_SCANNER_ALERT_EXCESS_FOLDERS.to_string(),
         (HEAL_SUB_SYS, HEAL_BITROT_CYCLE) => ENV_SCANNER_BITROT_CYCLE_SECS.to_string(),
+        (BACKUP_GDRIVE_SUB_SYS, ENABLE_KEY) => ENV_BACKUP_GDRIVE_ENABLE.to_string(),
+        (BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_CREDENTIALS_SECRET) => ENV_BACKUP_GDRIVE_CREDENTIALS_SECRET.to_string(),
+        (BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_SHARED_DRIVE_ID) => ENV_BACKUP_GDRIVE_SHARED_DRIVE_ID.to_string(),
+        (BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_ROOT_FOLDER_ID) => ENV_BACKUP_GDRIVE_ROOT_FOLDER_ID.to_string(),
+        (BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_BUCKETS) => ENV_BACKUP_GDRIVE_BUCKETS.to_string(),
+        (BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_RECONCILE_INTERVAL) => ENV_BACKUP_GDRIVE_RECONCILE_INTERVAL_SECS.to_string(),
+        (BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_GC_INTERVAL) => ENV_BACKUP_GDRIVE_GC_INTERVAL_SECS.to_string(),
+        (BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_DELETE_RETENTION_DAYS) => ENV_BACKUP_GDRIVE_DELETE_RETENTION_DAYS.to_string(),
+        (BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_MAX_DAILY_UPLOAD_BYTES) => ENV_BACKUP_GDRIVE_MAX_DAILY_UPLOAD_BYTES.to_string(),
+        (BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_WORKERS) => ENV_BACKUP_GDRIVE_WORKERS.to_string(),
+        (BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_QPS) => ENV_BACKUP_GDRIVE_QPS.to_string(),
         (IDENTITY_OPENID_SUB_SYS, ENABLE_KEY) => ENV_IDENTITY_OPENID_ENABLE.to_string(),
         (IDENTITY_OPENID_SUB_SYS, OIDC_CONFIG_URL) => ENV_IDENTITY_OPENID_CONFIG_URL.to_string(),
         (IDENTITY_OPENID_SUB_SYS, OIDC_ISSUER) => ENV_IDENTITY_OPENID_ISSUER.to_string(),
@@ -2583,6 +2675,73 @@ identity_openid config_url="https://issuer.example" client_id="console""#,
         assert_eq!(response.keys_help.len(), 1);
         assert_eq!(response.keys_help[0].key, "speed");
         assert_eq!(response.keys_help[0].type_name, "fastest|fast|default|slow|slowest");
+    }
+
+    #[test]
+    fn build_help_response_reports_backup_gdrive_keys_and_env_names() {
+        let response = build_help_response(Some("backup_gdrive"), None, false).expect("backup_gdrive help response");
+
+        assert_eq!(response.sub_sys, "backup_gdrive");
+        assert!(!response.multiple_targets);
+        let keys: Vec<&str> = response
+            .keys_help
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .filter(|key| *key != COMMENT_KEY)
+            .collect();
+        assert_eq!(keys, rustfs_config::BACKUP_GDRIVE_KEYS, "every config key is documented, in order");
+        assert!(
+            !response
+                .keys_help
+                .iter()
+                .find(|entry| entry.key == "shared_drive_id")
+                .expect("shared_drive_id help")
+                .optional
+        );
+
+        assert_eq!(env_help_key(BACKUP_GDRIVE_SUB_SYS, ENABLE_KEY), "RUSTFS_BACKUP_GDRIVE_ENABLE");
+        assert_eq!(
+            env_help_key(BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_CREDENTIALS_SECRET),
+            "RUSTFS_BACKUP_GDRIVE_CREDENTIALS_SECRET"
+        );
+        assert_eq!(
+            env_help_key(BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_RECONCILE_INTERVAL),
+            "RUSTFS_BACKUP_GDRIVE_RECONCILE_INTERVAL_SECS"
+        );
+        assert_eq!(
+            env_help_key(BACKUP_GDRIVE_SUB_SYS, BACKUP_GDRIVE_GC_INTERVAL),
+            "RUSTFS_BACKUP_GDRIVE_GC_INTERVAL_SECS"
+        );
+    }
+
+    #[test]
+    fn backup_gdrive_credentials_are_redacted_in_config_reads() {
+        let mut config = ServerConfig::new();
+        let directives = parse_config_directives(
+            r#"backup_gdrive enable="on" shared_drive_id="0Adrive" credentials_secret="{\"private_key\":\"pk\"}""#,
+            false,
+        )
+        .expect("parse backup_gdrive directive");
+        validate_config_directives(&directives).expect("backup_gdrive keys are supported");
+        apply_set_directives(&mut config, &directives).expect("apply backup_gdrive directive");
+
+        let selector = ConfigSelector {
+            sub_system: BACKUP_GDRIVE_SUB_SYS.to_string(),
+            target: Some(DEFAULT_DELIMITER.to_string()),
+        };
+        let redacted =
+            String::from_utf8(render_selected_config(&config, &selector, true).expect("render redacted")).expect("utf8");
+        assert!(redacted.contains(r#"shared_drive_id="0Adrive""#), "{redacted}");
+        assert!(redacted.contains(r#"credentials_secret="*redacted*""#), "{redacted}");
+        assert!(!redacted.contains("private_key"), "the service-account key leaked: {redacted}");
+
+        let full = String::from_utf8(render_full_config(&config, false)).expect("utf8");
+        assert!(
+            full.contains("private_key"),
+            "the unredacted render carries the value the history snapshot restores"
+        );
+        let history = full.lines().map(redact_config_history_line).collect::<Vec<_>>().join("\n");
+        assert!(!history.contains("private_key"), "the service-account key leaked into history: {history}");
     }
 
     #[test]

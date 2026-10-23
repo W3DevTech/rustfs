@@ -19,6 +19,8 @@
 use crate::error::is_err_bucket_not_found;
 #[cfg(feature = "gcs")]
 use crate::services::tier::warm_backend_gcs::WarmBackendGCS;
+#[cfg(feature = "gdrive")]
+use crate::services::tier::warm_backend_gdrive::WarmBackendGDrive;
 use crate::services::tier::{
     tier::{ERR_TIER_BACKEND_IN_USE, ERR_TIER_INVALID_CONFIG, ERR_TIER_TYPE_UNSUPPORTED},
     tier_config::{TierConfig, TierType},
@@ -68,6 +70,12 @@ pub(crate) const MAX_MULTIPART_PUT_OBJECT_SIZE: i64 = 1024 * 1024 * 1024 * 1024 
 /// Part-count ceiling S3-compatible services impose on a multipart upload.
 pub(crate) const MAX_PARTS_COUNT: i64 = 10000;
 pub(crate) const WARM_BACKEND_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Internal-metadata suffixes (written under both internal prefixes via `metadata_compat`) that
+/// name the object version a transition upload came from. Backends that can record provenance
+/// remotely (Google Drive) read them; the S3 family strips every other internal key from the
+/// request, and GCS ignores the map.
+pub(crate) const TRANSITION_SOURCE_BUCKET_SUFFIX: &str = "transition-source-bucket";
+pub(crate) const TRANSITION_SOURCE_VERSION_ID_SUFFIX: &str = "transition-source-version-id";
 const WARM_BACKEND_PROBE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 const WARM_BACKEND_PROBE_FINAL_RECONCILE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -75,6 +83,34 @@ const WARM_BACKEND_PROBE_FINAL_RECONCILE_TIMEOUT: Duration = Duration::from_secs
 pub struct WarmBackendGetOpts {
     pub start_offset: i64,
     pub length: i64,
+}
+
+/// `io::Error` carrying the S3-style 404 `ErrorResponse` tier callers classify as "remote object gone".
+#[cfg(feature = "gdrive")]
+pub(crate) fn remote_object_missing_error(message: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        ErrorResponse {
+            code: S3ErrorCode::NoSuchKey,
+            message: message.to_string(),
+            status_code: StatusCode::NOT_FOUND,
+            ..Default::default()
+        },
+    )
+}
+
+/// `io::Error` carrying the S3-style 403 `ErrorResponse` tier callers classify as rejected credentials.
+#[cfg(feature = "gdrive")]
+pub(crate) fn remote_access_denied_error(message: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        ErrorResponse {
+            code: S3ErrorCode::AccessDenied,
+            message: message.to_string(),
+            status_code: StatusCode::FORBIDDEN,
+            ..Default::default()
+        },
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -137,6 +173,13 @@ pub trait WarmBackend {
 
     fn validate_remote_version_id(&self, _remote_version_id: &str) -> Result<(), std::io::Error> {
         Ok(())
+    }
+
+    /// Whether every successful PUT returns an opaque (non-UUID) remote version. Such a tier can only
+    /// commit a transition behind the remote version-state fleet gate, so the transition path checks the
+    /// gate before uploading instead of uploading and then cleaning up the rejected copy.
+    fn returns_opaque_remote_versions(&self) -> bool {
+        false
     }
 
     /// Return `Ok` only after the backend has consumed the complete declared
@@ -502,6 +545,10 @@ impl WarmBackend for MeteredWarmBackend {
     /// remote request, so it is delegated without a counter.
     fn validate_remote_version_id(&self, remote_version_id: &str) -> Result<(), std::io::Error> {
         self.inner.validate_remote_version_id(remote_version_id)
+    }
+
+    fn returns_opaque_remote_versions(&self) -> bool {
+        self.inner.returns_opaque_remote_versions()
     }
 
     async fn put(&self, object: &str, r: ReaderImpl, length: i64) -> Result<String, std::io::Error> {
@@ -999,6 +1046,34 @@ pub async fn new_warm_backend(tier: &TierConfig, probe: bool) -> Result<WarmBack
                 });
             }
         }
+        #[cfg(not(feature = "gdrive"))]
+        TierType::GDrive => {
+            return Err(AdminError {
+                code: ERR_TIER_TYPE_UNSUPPORTED.code.clone(),
+                message: "This build does not include the Google Drive backend; rebuild with the gdrive feature".to_string(),
+                status_code: StatusCode::NOT_IMPLEMENTED,
+            });
+        }
+        #[cfg(feature = "gdrive")]
+        TierType::GDrive => {
+            let Some(gdrive_config) = tier.gdrive.as_ref() else {
+                return Err(AdminError {
+                    code: "XRustFSAdminTierInvalidConfig".to_string(),
+                    message: "GDrive tier configuration not found".to_string(),
+                    status_code: StatusCode::BAD_REQUEST,
+                });
+            };
+            match WarmBackendGDrive::new(gdrive_config, &tier.name).await {
+                Ok(backend) => d = Some(Box::new(backend)),
+                Err(err) => {
+                    return Err(AdminError {
+                        code: "XRustFSAdminTierInvalidConfig".to_string(),
+                        message: format!("Unable to setup remote tier, check tier configuration: {err}"),
+                        status_code: StatusCode::BAD_REQUEST,
+                    });
+                }
+            }
+        }
         TierType::R2 => {
             if let Some(r2_config) = tier.r2.as_ref() {
                 let dd = WarmBackendR2::new(r2_config, &tier.name).await;
@@ -1095,6 +1170,25 @@ mod tests {
 
     const PROBE_VERSION: &str = "remote-v2";
 
+    #[cfg(not(feature = "gdrive"))]
+    #[tokio::test]
+    async fn gdrive_backend_not_compiled_preserves_config() {
+        let json = r#"{"name":"ARCHIVE","type":"gdrive","gdrive":{"sharedDriveId":"0Adrive","creds":"secret"}}"#;
+        let tier: TierConfig = serde_json::from_str(json).expect("GDrive config remains readable without the backend");
+        assert_eq!(tier.tier_type, TierType::GDrive);
+        let encoded = serde_json::to_vec(&tier).expect("GDrive config remains writable");
+        let restored: TierConfig = serde_json::from_slice(&encoded).expect("GDrive config round trips");
+        assert_eq!(restored.tier_type, TierType::GDrive);
+        let restored_gdrive = restored.gdrive.as_ref().expect("GDrive settings preserved");
+        assert_eq!(restored_gdrive.shared_drive_id, "0Adrive");
+        assert_eq!(restored_gdrive.creds, "secret");
+        assert_eq!(tier.redacted().gdrive.expect("redacted GDrive settings").creds, "REDACTED");
+        match new_warm_backend(&tier, false).await {
+            Ok(_) => panic!("an excluded GDrive backend cannot be constructed"),
+            Err(err) => assert_eq!(err.status_code, StatusCode::NOT_IMPLEMENTED),
+        }
+    }
+
     #[cfg(not(feature = "gcs"))]
     #[tokio::test]
     async fn gcs_backend_not_compiled_preserves_config() {
@@ -1149,6 +1243,62 @@ mod tests {
         async fn in_use(&self) -> Result<bool, std::io::Error> {
             Ok(false)
         }
+    }
+
+    struct OpaqueVersionBackend;
+
+    #[async_trait::async_trait]
+    impl WarmBackend for OpaqueVersionBackend {
+        fn returns_opaque_remote_versions(&self) -> bool {
+            true
+        }
+
+        async fn put(&self, _object: &str, _r: ReaderImpl, _length: i64) -> Result<String, std::io::Error> {
+            Err(std::io::Error::other("unused"))
+        }
+
+        async fn put_with_meta(
+            &self,
+            _object: &str,
+            _r: ReaderImpl,
+            _length: i64,
+            _meta: HashMap<String, String>,
+        ) -> Result<String, std::io::Error> {
+            Err(std::io::Error::other("unused"))
+        }
+
+        async fn get(&self, _object: &str, _rv: &str, _opts: WarmBackendGetOpts) -> Result<ReadCloser, std::io::Error> {
+            Err(std::io::Error::other("unused"))
+        }
+
+        async fn remove(&self, _object: &str, _rv: &str) -> Result<(), std::io::Error> {
+            Err(std::io::Error::other("unused"))
+        }
+
+        async fn in_use(&self) -> Result<bool, std::io::Error> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn metering_preserves_whether_a_backend_returns_opaque_versions() {
+        let opaque = MeteredWarmBackend {
+            inner: Box::new(OpaqueVersionBackend),
+        };
+        assert!(
+            opaque.returns_opaque_remote_versions(),
+            "the metering wrapper must forward the opaque-version declaration, or the pre-upload gate check is skipped"
+        );
+        let default = MeteredWarmBackend {
+            inner: Box::new(CountingBackend {
+                put_result: || Ok("remote-v1".to_string()),
+                removes: Arc::new(AtomicUsize::new(0)),
+            }),
+        };
+        assert!(
+            !default.returns_opaque_remote_versions(),
+            "backends that do not opt in keep the existing upload-then-check behaviour"
+        );
     }
 
     fn tier_cell(operation: TierRequestOperation, outcome: TierRequestOutcome) -> u64 {

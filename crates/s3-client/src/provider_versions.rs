@@ -134,6 +134,16 @@ impl ProviderVersionCapabilities {
                 conditional_create: ConditionalCreateCapability::Unsupported,
                 exact_get_delete: true,
             }
+        } else if tier_type.eq_ignore_ascii_case("gdrive") {
+            // The remote version is a Drive file ID, which names exactly one stored file;
+            // GET and DELETE address it directly and never fall back to the latest version.
+            Self {
+                raw_version_header: None,
+                bucket_versioning_state: false,
+                list_object_versions: false,
+                conditional_create: ConditionalCreateCapability::Unsupported,
+                exact_get_delete: true,
+            }
         } else if tier_type.eq_ignore_ascii_case("gcs") {
             Self {
                 raw_version_header: None,
@@ -313,6 +323,7 @@ mod tests {
             ("tencent", false, false, ConditionalCreateCapability::Unsupported, true),
             ("huaweicloud", false, false, ConditionalCreateCapability::Unsupported, true),
             ("gcs", false, false, ConditionalCreateCapability::GenerationMatchZero, false),
+            ("gdrive", false, false, ConditionalCreateCapability::Unsupported, true),
             ("azure", false, false, ConditionalCreateCapability::Unsupported, false),
             ("unsupported", false, false, ConditionalCreateCapability::Unsupported, false),
         ] {

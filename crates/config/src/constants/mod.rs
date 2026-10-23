@@ -14,6 +14,7 @@
 
 pub(crate) mod api;
 pub(crate) mod app;
+pub(crate) mod backup_gdrive;
 pub(crate) mod body_limits;
 pub(crate) mod capacity;
 pub(crate) mod compress;

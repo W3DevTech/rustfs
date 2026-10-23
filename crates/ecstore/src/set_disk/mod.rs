@@ -923,6 +923,8 @@ pub(crate) use ops::object::{
 mod read;
 mod replication;
 pub(crate) mod shard_source;
+#[cfg(all(test, feature = "test-util", feature = "gdrive"))]
+mod transition_gdrive_tests;
 #[cfg(all(test, feature = "test-util"))]
 mod transition_matrix_tests;
 

@@ -2236,6 +2236,7 @@ impl DefaultObjectUsecase {
                     &key,
                     rustfs_scanner::SegmentInvalidationProducerIdentity::PutObject,
                 );
+                crate::app::backup_hint::notify_object_changed(&bucket, &key);
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     "app_post_store_dirty_usage_record",
                     dirty_usage_stage_start,

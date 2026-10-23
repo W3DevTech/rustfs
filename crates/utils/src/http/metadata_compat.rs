@@ -116,6 +116,11 @@ pub const SUFFIX_ODM_SOURCE_VERSION_ID: &str = "odm-source-version-id";
 /// When the object was pulled from the source, RFC 3339.
 pub const SUFFIX_ODM_PULLED_AT: &str = "odm-pulled-at";
 
+/// Google Drive backup status of an object version: `v1;<fileId|tier>;<etag>;<unix_ts>`.
+/// Written by the backup reconciler; a version is backed up only while the recorded ETag
+/// equals its current ETag.
+pub const SUFFIX_BACKUP_GDRIVE: &str = "backup-gdrive";
+
 /// Case-insensitive (ASCII) check that `s` begins with `prefix`. Equivalent to
 /// `s.to_lowercase().starts_with(prefix)` when `prefix` is ASCII (as both internal prefixes are),
 /// but without allocating.
@@ -721,6 +726,22 @@ mod tests {
         remove_str(&mut metadata, SUFFIX_ODM_SOURCE);
         assert!(!contains_key_str(&metadata, SUFFIX_ODM_SOURCE));
         assert!(contains_key_str(&metadata, SUFFIX_ODM_SOURCE_ETAG));
+    }
+
+    #[test]
+    fn backup_gdrive_status_is_an_internal_key_under_both_prefixes() {
+        let mut metadata = HashMap::new();
+        insert_str(&mut metadata, SUFFIX_BACKUP_GDRIVE, "v1;file;etag;1".to_string());
+
+        assert_eq!(metadata.len(), 2, "the record is written under both prefixes");
+        for prefix in [RUSTFS_INTERNAL_PREFIX, MINIO_INTERNAL_PREFIX] {
+            let key = format!("{prefix}{SUFFIX_BACKUP_GDRIVE}");
+            assert!(is_internal_key(&key), "{key} must be hidden from user metadata");
+            assert_eq!(metadata.get(&key).map(String::as_str), Some("v1;file;etag;1"));
+        }
+        assert_eq!(get_consistent_str(&metadata, SUFFIX_BACKUP_GDRIVE), Some("v1;file;etag;1"));
+        remove_str(&mut metadata, SUFFIX_BACKUP_GDRIVE);
+        assert!(!contains_key_str(&metadata, SUFFIX_BACKUP_GDRIVE));
     }
 
     #[test]

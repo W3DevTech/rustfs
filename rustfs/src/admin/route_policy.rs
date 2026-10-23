@@ -39,6 +39,9 @@ const ENABLE_USER: AdminActionRef = AdminActionRef::new("EnableUserAdminAction")
 const EXPORT_BUCKET_METADATA: AdminActionRef = AdminActionRef::new("ExportBucketMetadataAction");
 const EXPORT_IAM: AdminActionRef = AdminActionRef::new("ExportIAMAction");
 const FORCE_UNLOCK: AdminActionRef = AdminActionRef::new("ForceUnlockAdminAction");
+const BACKUP_CONTROL: AdminActionRef = AdminActionRef::new("BackupControlAction");
+const BACKUP_RESTORE: AdminActionRef = AdminActionRef::new("BackupRestoreAction");
+const BACKUP_STATUS: AdminActionRef = AdminActionRef::new("BackupStatusAction");
 const GET_BUCKET_TARGET: AdminActionRef = AdminActionRef::new("GetBucketTargetAction");
 const GET_BUCKET_ON_DEMAND_MIGRATION: AdminActionRef = AdminActionRef::new("GetBucketOnDemandMigrationAction");
 const GET_GROUP: AdminActionRef = AdminActionRef::new("GetGroupAdminAction");
@@ -382,6 +385,34 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(HttpMethod::Put, "/rustfs/admin/v3/tier", SET_TIER, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v3/tier/{tiername}", SET_TIER, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v3/tier/clear", SET_TIER, RouteRiskLevel::High),
+    admin(HttpMethod::Put, "/rustfs/admin/v3/backup/lifecycle", SET_TIER, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/backup/status",
+        BACKUP_STATUS,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v3/backup/reconcile",
+        BACKUP_CONTROL,
+        RouteRiskLevel::High,
+    ),
+    admin(HttpMethod::Post, "/rustfs/admin/v3/backup/pause", BACKUP_CONTROL, RouteRiskLevel::High),
+    admin(HttpMethod::Post, "/rustfs/admin/v3/backup/resume", BACKUP_CONTROL, RouteRiskLevel::High),
+    admin(HttpMethod::Post, "/rustfs/admin/v3/backup/restore", BACKUP_RESTORE, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v3/backup/restore/cancel",
+        BACKUP_RESTORE,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/backup/restore/status",
+        BACKUP_RESTORE,
+        RouteRiskLevel::Sensitive,
+    ),
     admin(
         HttpMethod::Put,
         "/rustfs/admin/v3/set-bucket-quota",
@@ -2378,6 +2409,7 @@ mod tests {
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/ilm/recovery/records/{control_id}", LIST_TIER);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/ilm/recovery/records/{control_id}", SET_TIER);
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/ilm/recovery/exports/{export_id}", SET_TIER);
+        assert_action(HttpMethod::Put, "/rustfs/admin/v3/backup/lifecycle", SET_TIER);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/ilm/transition/run", SET_TIER);
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/ilm/transition/jobs/{job_id}", SET_TIER);
         assert_action(HttpMethod::Delete, "/rustfs/admin/v3/ilm/transition/jobs/{job_id}", SET_TIER);
@@ -2470,6 +2502,36 @@ mod tests {
             SET_BUCKET_ON_DEMAND_MIGRATION,
         );
         assert_not_action(HttpMethod::Put, "/rustfs/admin/v3/on-demand-migration/{bucket}", SET_BUCKET_TARGET);
+    }
+
+    #[test]
+    fn route_policy_splits_backup_into_status_and_control_actions() {
+        assert_action(HttpMethod::Get, "/rustfs/admin/v3/backup/status", BACKUP_STATUS);
+        for path in [
+            "/rustfs/admin/v3/backup/reconcile",
+            "/rustfs/admin/v3/backup/pause",
+            "/rustfs/admin/v3/backup/resume",
+        ] {
+            assert_action(HttpMethod::Post, path, BACKUP_CONTROL);
+            assert_not_action(HttpMethod::Post, path, BACKUP_STATUS);
+            assert_not_action(HttpMethod::Post, path, SET_TIER);
+        }
+        // Restore writes objects, so it has its own action: neither status nor control reaches it.
+        assert_action(HttpMethod::Post, "/rustfs/admin/v3/backup/restore", BACKUP_RESTORE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v3/backup/restore/cancel", BACKUP_RESTORE);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v3/backup/restore/status", BACKUP_RESTORE);
+        for (method, path) in [
+            (HttpMethod::Post, "/rustfs/admin/v3/backup/restore"),
+            (HttpMethod::Post, "/rustfs/admin/v3/backup/restore/cancel"),
+            (HttpMethod::Get, "/rustfs/admin/v3/backup/restore/status"),
+        ] {
+            assert_not_action(method, path, BACKUP_CONTROL);
+            assert_not_action(method, path, BACKUP_STATUS);
+            assert_not_action(method, path, SET_TIER);
+        }
+        // The read never needs the control action, and the TTL helper keeps its tier action.
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v3/backup/status", BACKUP_CONTROL);
+        assert_action(HttpMethod::Put, "/rustfs/admin/v3/backup/lifecycle", SET_TIER);
     }
 
     #[test]

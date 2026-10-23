@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod audit;
+pub mod backup_gdrive;
 pub mod bucket;
 pub mod bucket_replication;
 pub mod cluster;
@@ -45,6 +46,9 @@ pub mod tier;
 
 pub(crate) use audit::{AuditTargetRuntimeStats, collect_audit_runtime_metrics};
 pub use audit::{AuditTargetStats, collect_audit_metrics};
+pub use backup_gdrive::{
+    BackupGdriveStats, collect_backup_gdrive_metrics, collect_backup_gdrive_stats, register_backup_gdrive_metrics_source,
+};
 pub use bucket::{BucketStats, collect_bucket_metrics};
 pub(crate) use bucket_replication::{
     BucketReplicationBacklogStats, BucketReplicationRuntimeStats, BucketReplicationTargetBacklogStats,

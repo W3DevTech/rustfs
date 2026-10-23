@@ -43,6 +43,8 @@ use crate::metrics::collectors::{
     ReplicationRuntimeStats,
     ScannerRuntimeStats,
     collect_audit_runtime_metrics,
+    collect_backup_gdrive_metrics,
+    collect_backup_gdrive_stats,
     collect_bucket_metrics,
     collect_bucket_replication_backlog_metrics,
     collect_bucket_replication_bandwidth_metrics,
@@ -1881,6 +1883,7 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                             has_seen_on_demand_migration_backfill_snapshot = true;
                             let on_demand_migration_backfill_server = on_demand_migration_backfill.server.clone();
                             metrics.extend(collect_on_demand_migration_backfill_metrics(&on_demand_migration_backfill));
+                            metrics.extend(collect_backup_gdrive_metrics(collect_backup_gdrive_stats().as_ref()));
                             let replication = collect_replication_stats().await;
                             metrics.extend(collect_replication_runtime_metrics(&ReplicationRuntimeStats {
                                 server: current_local_node_identity(),

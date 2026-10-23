@@ -850,6 +850,7 @@ impl DefaultObjectUsecase {
                     &key,
                     rustfs_scanner::SegmentInvalidationProducerIdentity::PutObject,
                 );
+                crate::app::backup_hint::notify_object_changed(&bucket, &key);
                 Ok::<_, S3Error>((oi, dest_versioned))
             }
         });

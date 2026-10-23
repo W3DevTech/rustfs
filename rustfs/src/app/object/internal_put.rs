@@ -739,6 +739,7 @@ impl DefaultObjectUsecase {
                     &key,
                     rustfs_scanner::SegmentInvalidationProducerIdentity::CompleteMultipartUpload,
                 );
+                crate::app::backup_hint::notify_object_changed(&bucket, &key);
                 Ok::<_, ApiError>(obj_info)
             }
         });

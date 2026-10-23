@@ -15,6 +15,7 @@
 // #730: configuration migration keeps legacy subsystem definitions available behind this module.
 
 mod audit;
+mod backup_gdrive;
 pub mod com;
 pub mod heal;
 mod notify;
@@ -27,7 +28,6 @@ use crate::error::Result;
 use crate::store::ECStore;
 use arc_swap::ArcSwap;
 use com::{STORAGE_CLASS_SUB_SYS, lookup_configs, read_config_without_migrate_with_recovery};
-use rustfs_config::HEAL_SUB_SYS;
 use rustfs_config::audit::{
     AUDIT_AMQP_SUB_SYS, AUDIT_KAFKA_SUB_SYS, AUDIT_MQTT_SUB_SYS, AUDIT_MYSQL_SUB_SYS, AUDIT_NATS_SUB_SYS, AUDIT_POSTGRES_SUB_SYS,
     AUDIT_PULSAR_SUB_SYS, AUDIT_REDIS_SUB_SYS, AUDIT_WEBHOOK_SUB_SYS,
@@ -38,6 +38,7 @@ use rustfs_config::notify::{
 };
 use rustfs_config::oidc::IDENTITY_OPENID_SUB_SYS;
 use rustfs_config::server_config::{register_default_kvs, set_global_server_config};
+use rustfs_config::{BACKUP_GDRIVE_SUB_SYS, HEAL_SUB_SYS};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -250,6 +251,7 @@ pub fn init() {
     kvs.insert(STORAGE_CLASS_SUB_SYS.to_owned(), storageclass::DEFAULT_KVS.clone());
     kvs.insert(rustfs_config::SCANNER_SUB_SYS.to_owned(), scanner::DEFAULT_KVS.clone());
     kvs.insert(HEAL_SUB_SYS.to_owned(), heal::DEFAULT_KVS.clone());
+    kvs.insert(BACKUP_GDRIVE_SUB_SYS.to_owned(), backup_gdrive::DEFAULT_KVS.clone());
     // New: Loading default configurations for notify_webhook and notify_mqtt
     // Referring subsystem names through constants to improve the readability and maintainability of the code
     kvs.insert(NOTIFY_WEBHOOK_SUB_SYS.to_owned(), notify::DEFAULT_NOTIFY_WEBHOOK_KVS.clone());
@@ -320,5 +322,18 @@ mod tests {
             .expect("heal defaults should exist");
 
         assert_eq!(heal_kvs.get(HEAL_BITROT_CYCLE), DEFAULT_HEAL_BITROT_CYCLE_SECS.to_string());
+    }
+
+    #[test]
+    fn backup_gdrive_defaults_are_registered_for_admin_config() {
+        init();
+        let cfg = Config::new();
+        let kvs = cfg
+            .get_value(BACKUP_GDRIVE_SUB_SYS, DEFAULT_DELIMITER)
+            .expect("backup_gdrive defaults should exist");
+
+        assert_eq!(kvs.get(rustfs_config::ENABLE_KEY), "off");
+        assert_eq!(kvs.get(rustfs_config::BACKUP_GDRIVE_BUCKETS), "*");
+        assert_eq!(kvs.get(rustfs_config::BACKUP_GDRIVE_CREDENTIALS_SECRET), "");
     }
 }

@@ -112,16 +112,16 @@ use s3s::dto::{
     GetBucketPolicyOutput, GetBucketPolicyStatusInput, GetBucketPolicyStatusOutput, GetBucketReplicationInput,
     GetBucketReplicationOutput, GetBucketTaggingInput, GetBucketTaggingOutput, GetBucketVersioningInput,
     GetBucketVersioningOutput, GetPublicAccessBlockInput, GetPublicAccessBlockOutput, HeadBucketInput, HeadBucketOutput,
-    LifecycleRule, ListBucketsInput, ListBucketsOutput, ListObjectVersionsInput, ListObjectVersionsOutput, ListObjectsInput,
-    ListObjectsOutput, ListObjectsV2Input, ListObjectsV2Output, MetadataEntry, NotificationConfiguration,
+    LifecycleRule, LifecycleRuleFilter, ListBucketsInput, ListBucketsOutput, ListObjectVersionsInput, ListObjectVersionsOutput,
+    ListObjectsInput, ListObjectsOutput, ListObjectsV2Input, ListObjectsV2Output, MetadataEntry, NotificationConfiguration,
     NotificationConfigurationFilter, Object, ObjectLockConfiguration, ObjectStorageClass, ObjectVersion,
     ObjectVersionStorageClass, PolicyStatus, PutBucketCorsInput, PutBucketCorsOutput, PutBucketEncryptionInput,
     PutBucketEncryptionOutput, PutBucketLifecycleConfigurationInput, PutBucketLifecycleConfigurationOutput,
     PutBucketNotificationConfigurationInput, PutBucketNotificationConfigurationOutput, PutBucketPolicyInput,
     PutBucketPolicyOutput, PutBucketReplicationInput, PutBucketReplicationOutput, PutBucketTaggingInput, PutBucketTaggingOutput,
     PutBucketVersioningInput, PutBucketVersioningOutput, PutPublicAccessBlockInput, PutPublicAccessBlockOutput,
-    ReplicationConfiguration, ServerSideEncryption, ServerSideEncryptionConfiguration, Tagging, Timestamp, UserMetadata,
-    VersioningConfiguration,
+    ReplicationConfiguration, ServerSideEncryption, ServerSideEncryptionConfiguration, Tagging, Timestamp, Transition,
+    TransitionStorageClass, UserMetadata, VersioningConfiguration,
 };
 use s3s::region::Region;
 use s3s::xml;
@@ -1383,6 +1383,95 @@ fn lifecycle_has_abort_multipart_rules(config: &BucketLifecycleConfiguration) ->
     })
 }
 
+/// ID of the lifecycle rule that `PUT /v3/backup/lifecycle` owns; the helper never edits any other rule.
+pub(crate) const TIER_TTL_RULE_ID: &str = "rustfs-gdrive-ttl";
+
+/// Upper bound for the helper's `days` (one century), far below the `i32` the rule stores.
+pub(crate) const TIER_TTL_MAX_DAYS: u32 = 36_500;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum TierTtlRuleError {
+    /// The rule built for the whole bucket would compete with an existing enabled transition rule.
+    #[error("lifecycle rule '{rule_id}' already transitions current versions; remove or disable it first")]
+    ConflictingTransition { rule_id: String },
+    #[error("days must be between 1 and {TIER_TTL_MAX_DAYS}")]
+    InvalidDays,
+}
+
+/// Whether the helper changed the bucket lifecycle configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TierTtlRuleOutcome {
+    Applied,
+    Unchanged,
+}
+
+fn tier_ttl_rule(tier: &str, days: i32) -> LifecycleRule {
+    LifecycleRule {
+        abort_incomplete_multipart_upload: None,
+        del_marker_expiration: None,
+        expiration: None,
+        filter: Some(LifecycleRuleFilter {
+            prefix: Some(String::new()),
+            ..Default::default()
+        }),
+        id: Some(TIER_TTL_RULE_ID.to_string()),
+        noncurrent_version_expiration: None,
+        noncurrent_version_transitions: None,
+        prefix: None,
+        status: ExpirationStatus::from_static(ExpirationStatus::ENABLED),
+        transitions: Some(vec![Transition {
+            date: None,
+            days: Some(days),
+            storage_class: Some(TransitionStorageClass::from(tier.to_string())),
+        }]),
+    }
+}
+
+/// Merge the whole-bucket `Transition{days, tier}` rule into `config`.
+///
+/// Returns `Ok(None)` when the configuration already holds exactly that rule, so repeating the call
+/// writes nothing. The rule covers every object, so any other enabled rule that transitions current
+/// versions overlaps it and is refused rather than silently racing it.
+pub(crate) fn merge_tier_ttl_rule(
+    mut config: BucketLifecycleConfiguration,
+    tier: &str,
+    days: u32,
+) -> Result<Option<BucketLifecycleConfiguration>, TierTtlRuleError> {
+    if !(1..=TIER_TTL_MAX_DAYS).contains(&days) {
+        return Err(TierTtlRuleError::InvalidDays);
+    }
+    let days = i32::try_from(days).map_err(|_| TierTtlRuleError::InvalidDays)?;
+    let desired = tier_ttl_rule(tier, days);
+
+    if let Some(conflict) = config.rules.iter().find(|rule| {
+        rule.id.as_deref() != Some(TIER_TTL_RULE_ID)
+            && rule.status == ExpirationStatus::from_static(ExpirationStatus::ENABLED)
+            && rule.transitions.as_ref().is_some_and(|transitions| {
+                transitions.iter().any(|transition| {
+                    transition
+                        .storage_class
+                        .as_ref()
+                        .is_some_and(|storage_class| !storage_class.as_str().is_empty())
+                })
+            })
+    }) {
+        return Err(TierTtlRuleError::ConflictingTransition {
+            rule_id: conflict.id.clone().unwrap_or_default(),
+        });
+    }
+
+    match config
+        .rules
+        .iter()
+        .position(|rule| rule.id.as_deref() == Some(TIER_TTL_RULE_ID))
+    {
+        Some(index) if config.rules[index] == desired => return Ok(None),
+        Some(index) => config.rules[index] = desired,
+        None => config.rules.push(desired),
+    }
+    Ok(Some(config))
+}
+
 #[derive(Clone, Default)]
 pub struct DefaultBucketUsecase {
     context: Option<Arc<AppContext>>,
@@ -2615,6 +2704,47 @@ impl DefaultBucketUsecase {
         }
 
         Ok(S3Response::new(PutBucketLifecycleConfigurationOutput::default()))
+    }
+
+    /// Ensure `bucket` carries the whole-bucket `Transition{days, tier}` rule [`TIER_TTL_RULE_ID`].
+    ///
+    /// The merged configuration is stored through the ordinary PutBucketLifecycleConfiguration use
+    /// case, so validation, peer reload, site replication and the transition scan behave exactly as
+    /// for an S3 client. Authorization is the caller's: this layer trusts it.
+    pub(crate) async fn execute_ensure_tier_ttl_rule(&self, bucket: &str, tier: &str, days: u32) -> S3Result<TierTtlRuleOutcome> {
+        let existing = match metadata_sys::get_lifecycle_config(bucket).await {
+            Ok((config, _)) => config,
+            Err(StorageError::ConfigNotFound) => BucketLifecycleConfiguration::default(),
+            Err(err) => return Err(ApiError::from(err).into()),
+        };
+        let merged = match merge_tier_ttl_rule(existing, tier, days) {
+            Ok(Some(merged)) => merged,
+            Ok(None) => return Ok(TierTtlRuleOutcome::Unchanged),
+            Err(err @ TierTtlRuleError::InvalidDays) => {
+                return Err(S3Error::with_message(S3ErrorCode::InvalidArgument, err.to_string()));
+            }
+            Err(err @ TierTtlRuleError::ConflictingTransition { .. }) => {
+                return Err(S3Error::with_message(S3ErrorCode::InvalidRequest, err.to_string()));
+            }
+        };
+
+        let put = S3Request {
+            input: PutBucketLifecycleConfigurationInput::builder()
+                .bucket(bucket.to_string())
+                .lifecycle_configuration(Some(merged))
+                .build()
+                .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, err.to_string()))?,
+            method: http::Method::PUT,
+            uri: http::Uri::from_static("/"),
+            headers: http::HeaderMap::new(),
+            extensions: http::Extensions::new(),
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        };
+        self.execute_put_bucket_lifecycle_configuration(put).await?;
+        Ok(TierTtlRuleOutcome::Applied)
     }
 
     pub async fn execute_put_bucket_notification_configuration(
@@ -5015,6 +5145,158 @@ mod tests {
         };
 
         assert!(lifecycle_has_transition_rules(&config));
+    }
+
+    fn plain_rule(id: &str, status: &'static str) -> LifecycleRule {
+        LifecycleRule {
+            status: ExpirationStatus::from_static(status),
+            expiration: None,
+            abort_incomplete_multipart_upload: None,
+            del_marker_expiration: None,
+            filter: None,
+            id: Some(id.to_string()),
+            noncurrent_version_expiration: None,
+            noncurrent_version_transitions: None,
+            prefix: None,
+            transitions: None,
+        }
+    }
+
+    fn transition_rule(id: &str, status: &'static str, tier: &str) -> LifecycleRule {
+        LifecycleRule {
+            transitions: Some(vec![Transition {
+                days: Some(30),
+                date: None,
+                storage_class: Some(TransitionStorageClass::from(tier.to_string())),
+            }]),
+            ..plain_rule(id, status)
+        }
+    }
+
+    fn lifecycle_of(rules: Vec<LifecycleRule>) -> BucketLifecycleConfiguration {
+        BucketLifecycleConfiguration {
+            expiry_updated_at: None,
+            rules,
+        }
+    }
+
+    fn ttl_rule_of(config: &BucketLifecycleConfiguration) -> &LifecycleRule {
+        let mut matching = config
+            .rules
+            .iter()
+            .filter(|rule| rule.id.as_deref() == Some(TIER_TTL_RULE_ID));
+        let rule = matching.next().expect("the TTL rule must be present");
+        assert!(matching.next().is_none(), "the TTL rule must never be duplicated");
+        rule
+    }
+
+    #[tokio::test]
+    async fn merge_tier_ttl_rule_adds_a_valid_whole_bucket_transition_rule() {
+        let merged = merge_tier_ttl_rule(BucketLifecycleConfiguration::default(), "COLD-DRIVE", 90)
+            .expect("an empty configuration accepts the rule")
+            .expect("an empty configuration changes");
+
+        let rule = ttl_rule_of(&merged);
+        assert_eq!(rule.status, ExpirationStatus::from_static(ExpirationStatus::ENABLED));
+        let transitions = rule.transitions.as_ref().expect("the rule transitions current versions");
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(transitions[0].days, Some(90));
+        assert!(transitions[0].date.is_none());
+        assert_eq!(
+            transitions[0].storage_class.as_ref().map(TransitionStorageClass::as_str),
+            Some("COLD-DRIVE")
+        );
+        assert_eq!(
+            rule.filter.as_ref().and_then(|filter| filter.prefix.as_deref()),
+            Some(""),
+            "the rule must cover the whole bucket"
+        );
+        validate_lifecycle_config(&merged, &ObjectLockConfiguration::default())
+            .await
+            .expect("the generated configuration must pass the PutBucketLifecycle validator");
+    }
+
+    #[test]
+    fn merge_tier_ttl_rule_is_idempotent_and_updates_in_place() {
+        let first = merge_tier_ttl_rule(lifecycle_of(vec![plain_rule("keep-me", ExpirationStatus::ENABLED)]), "COLD-DRIVE", 90)
+            .expect("merge")
+            .expect("first merge changes the configuration");
+        assert_eq!(
+            merge_tier_ttl_rule(first.clone(), "COLD-DRIVE", 90).expect("merge"),
+            None,
+            "repeating the same request must not rewrite the configuration"
+        );
+
+        let changed = merge_tier_ttl_rule(first.clone(), "COLD-DRIVE", 30)
+            .expect("merge")
+            .expect("a different day count changes the rule");
+        assert_eq!(changed.rules.len(), 2, "the existing rule is replaced, never duplicated");
+        assert_eq!(changed.rules[0].id.as_deref(), Some("keep-me"), "unrelated rules keep their place");
+        assert_eq!(ttl_rule_of(&changed).transitions.as_ref().expect("transitions")[0].days, Some(30));
+
+        let retiered = merge_tier_ttl_rule(first, "OTHER-DRIVE", 90)
+            .expect("merge")
+            .expect("a different tier changes the rule");
+        assert_eq!(
+            ttl_rule_of(&retiered).transitions.as_ref().expect("transitions")[0]
+                .storage_class
+                .as_ref()
+                .map(TransitionStorageClass::as_str),
+            Some("OTHER-DRIVE")
+        );
+    }
+
+    #[test]
+    fn merge_tier_ttl_rule_refuses_only_an_overlapping_enabled_transition() {
+        let conflict = merge_tier_ttl_rule(
+            lifecycle_of(vec![transition_rule("archive-all", ExpirationStatus::ENABLED, "WARM")]),
+            "COLD-DRIVE",
+            90,
+        )
+        .expect_err("another enabled transition rule overlaps the whole-bucket rule");
+        assert_eq!(
+            conflict,
+            TierTtlRuleError::ConflictingTransition {
+                rule_id: "archive-all".to_string()
+            }
+        );
+
+        let mut expiry_only = plain_rule("expire", ExpirationStatus::ENABLED);
+        expiry_only.expiration = Some(LifecycleExpiration {
+            days: Some(365),
+            ..Default::default()
+        });
+        let mut noncurrent_only = plain_rule("noncurrent", ExpirationStatus::ENABLED);
+        noncurrent_only.noncurrent_version_transitions = Some(vec![NoncurrentVersionTransition {
+            noncurrent_days: Some(7),
+            newer_noncurrent_versions: None,
+            storage_class: Some(TransitionStorageClass::from_static("WARM")),
+        }]);
+        let merged = merge_tier_ttl_rule(
+            lifecycle_of(vec![
+                transition_rule("disabled", ExpirationStatus::DISABLED, "WARM"),
+                expiry_only,
+                noncurrent_only,
+            ]),
+            "COLD-DRIVE",
+            90,
+        )
+        .expect("disabled, expiry-only and noncurrent-only rules do not overlap current-version transitions")
+        .expect("the rule is added");
+        assert_eq!(merged.rules.len(), 4);
+    }
+
+    #[test]
+    fn merge_tier_ttl_rule_rejects_out_of_range_days() {
+        for days in [0, TIER_TTL_MAX_DAYS + 1, u32::MAX] {
+            assert_eq!(
+                merge_tier_ttl_rule(BucketLifecycleConfiguration::default(), "COLD-DRIVE", days).expect_err("out of range"),
+                TierTtlRuleError::InvalidDays,
+                "{days} days must be refused"
+            );
+        }
+        merge_tier_ttl_rule(BucketLifecycleConfiguration::default(), "COLD-DRIVE", TIER_TTL_MAX_DAYS)
+            .expect("the upper bound itself is accepted");
     }
 
     #[test]

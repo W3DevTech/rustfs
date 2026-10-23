@@ -949,6 +949,13 @@ impl DefaultObjectUsecase {
         let resp_elements =
             build_event_resp_elements(&S3Response::new(DeleteObjectsOutput::default()), &request_context.request_id);
         let deleted_any = delete_results.iter().any(|result| result.delete_object.is_some());
+        for deleted_object in delete_results
+            .iter()
+            .filter(|result| result.emit_side_effects)
+            .filter_map(|result| result.delete_object.as_ref())
+        {
+            crate::app::backup_hint::notify_object_changed(&bucket, &deleted_object.object_name);
+        }
         let delete_producers = delete_results
             .iter()
             .filter(|result| result.emit_side_effects)
@@ -1386,6 +1393,7 @@ impl DefaultObjectUsecase {
             rustfs_scanner::SegmentInvalidationProducerIdentity::DeleteObject
         };
         rustfs_scanner::record_dirty_usage_object_from_producer(&bucket, &key, producer);
+        crate::app::backup_hint::notify_object_changed(&bucket, &key);
         result
     }
 }

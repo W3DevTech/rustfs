@@ -48,7 +48,7 @@ use tracing::{debug, error, info, warn};
 use crate::error::{Error, Result, StorageError, stable_io_error};
 use crate::services::tier::{
     tier_admin::TierCreds,
-    tier_config::{TIER_CREDENTIAL_REDACTED, TierConfig, TierType, TierWasabi},
+    tier_config::{TIER_CREDENTIAL_REDACTED, TierConfig, TierType, TierWasabi, is_drive_id},
     tier_handlers::{ERR_TIER_ALREADY_EXISTS, ERR_TIER_NAME_NOT_UPPERCASE, ERR_TIER_NOT_FOUND, ERR_TIER_RESERVED_NAME},
     warm_backend::{
         TransitionCandidateProbe, WARM_BACKEND_PROBE_TIMEOUT, WarmBackend, check_warm_backend, check_warm_backend_until,
@@ -264,6 +264,8 @@ const EXTERNAL_TIER_TYPE_S3: i32 = 1;
 const EXTERNAL_TIER_TYPE_AZURE: i32 = 2;
 const EXTERNAL_TIER_TYPE_GCS: i32 = 3;
 const EXTERNAL_TIER_TYPE_MINIO: i32 = 4;
+/// RustFS-only; readers that predate Drive tiers decode it as an unsupported tier.
+const EXTERNAL_TIER_TYPE_GDRIVE: i32 = 5;
 const EXTERNAL_TIER_VERSION_WASABI_V1: &str = "rustfs-wasabi-v1";
 const EXTERNAL_TIER_WASABI_ENDPOINT_SENTINEL: &str = "rustfs-wasabi-v1:";
 const TIER_BACKEND_IDENTITY_VERSION: u8 = 2;
@@ -338,6 +340,11 @@ fn normalize_s3_gcs_add_tier_name(config: &mut TierConfig) -> std::result::Resul
                 normalize_add_tier_name_fields(&mut config.name, &mut gcs.name, "GCS")?;
             }
         }
+        TierType::GDrive => {
+            if let Some(gdrive) = config.gdrive.as_mut() {
+                normalize_add_tier_name_fields(&mut config.name, &mut gdrive.name, "GDrive")?;
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -379,6 +386,26 @@ fn validate_gcs_credentials_json(credentials: &str) -> std::result::Result<(), A
         .map_err(|_| tier_invalid_config("GCS credentials must be valid service account JSON"))?;
     if value.get("type").and_then(serde_json::Value::as_str) != Some("service_account") {
         return Err(tier_invalid_config("GCS credentials must describe a service account"));
+    }
+    Ok(())
+}
+
+fn validate_gdrive_config(gdrive: &crate::services::tier::tier_config::TierGDrive) -> std::result::Result<(), AdminError> {
+    if gdrive.creds.is_empty() || credential_is_redacted(&gdrive.creds) {
+        return Err(ERR_TIER_MISSING_CREDENTIALS.clone());
+    }
+    let value: serde_json::Value = serde_json::from_str(&gdrive.creds)
+        .map_err(|_| tier_invalid_config("Google Drive credentials must be valid service account JSON"))?;
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("service_account") {
+        return Err(tier_invalid_config("Google Drive credentials must describe a service account"));
+    }
+    if gdrive.shared_drive_id.is_empty() {
+        return Err(tier_invalid_config("Google Drive tiers require a Shared Drive ID"));
+    }
+    for (label, id) in [("Shared Drive ID", &gdrive.shared_drive_id), ("folder ID", &gdrive.folder_id)] {
+        if !id.is_empty() && !is_drive_id(id) {
+            return Err(tier_invalid_config(format!("Google Drive {label} contains unsupported characters")));
+        }
     }
     Ok(())
 }
@@ -445,6 +472,11 @@ fn validate_tier_config_credentials(config: &TierConfig) -> std::result::Result<
         TierType::GCS => {
             if let Some(gcs) = config.gcs.as_ref() {
                 validate_gcs_credentials_json(&gcs.creds)?;
+            }
+        }
+        TierType::GDrive => {
+            if let Some(gdrive) = config.gdrive.as_ref() {
+                validate_gdrive_config(gdrive)?;
             }
         }
         TierType::R2 => {
@@ -2156,6 +2188,27 @@ fn tier_backend_identity(config: &TierConfig) -> io::Result<TierDestinationId> {
         );
     }
 
+    if matches!(config.tier_type, TierType::GDrive) {
+        // The destination is the Drive folder subtree, independent of the service account that reaches it.
+        let gdrive = config
+            .gdrive
+            .as_ref()
+            .ok_or_else(|| io::Error::other("tier backend identity payload is missing"))?;
+        let root = if gdrive.folder_id.is_empty() {
+            gdrive.shared_drive_id.as_str()
+        } else {
+            gdrive.folder_id.as_str()
+        };
+        return encode_tier_backend_identity(
+            "gdrive",
+            "",
+            &gdrive.shared_drive_id,
+            &format!("{root}/{}", normalized_tier_prefix(&config.tier_type, &gdrive.prefix)),
+            "",
+            "",
+        );
+    }
+
     let (tier_type, endpoint, bucket, prefix, region, routing_account) = match config.tier_type {
         TierType::S3 => config.s3.as_ref().map(|value| {
             (
@@ -2167,7 +2220,7 @@ fn tier_backend_identity(config: &TierConfig) -> io::Result<TierDestinationId> {
                 "",
             )
         }),
-        TierType::Wasabi => None,
+        TierType::Wasabi | TierType::GDrive => None,
         TierType::RustFS => config.rustfs.as_ref().map(|value| {
             (
                 "rustfs",
@@ -2291,6 +2344,7 @@ fn normalized_tier_prefix<'a>(tier_type: &TierType, prefix: &'a str) -> &'a str 
         | TierType::Huaweicloud
         | TierType::Azure
         | TierType::GCS
+        | TierType::GDrive
         | TierType::R2 => prefix.strip_suffix('/').unwrap_or(prefix),
         TierType::Unsupported => prefix,
     }
@@ -2336,6 +2390,10 @@ impl WarmBackend for SharedWarmBackendProxy {
 
     fn validate_remote_version_id(&self, remote_version_id: &str) -> io::Result<()> {
         self.0.validate_remote_version_id(remote_version_id)
+    }
+
+    fn returns_opaque_remote_versions(&self) -> bool {
+        self.0.returns_opaque_remote_versions()
     }
 
     async fn put(&self, object: &str, r: rustfs_s3_client::transition_api::ReaderImpl, length: i64) -> io::Result<String> {
@@ -2784,6 +2842,20 @@ fn external_tier_alias_from_compatible_payload(
     }
 }
 
+/// Drive tiers reuse the compatible-backend payload so the positional wire layout is unchanged:
+/// `bucket` is the Shared Drive ID, `endpoint` the optional folder ID and `secret_key` the
+/// service account JSON.
+fn external_tier_compatible_from_gdrive(gdrive: &crate::services::tier::tier_config::TierGDrive) -> ExternalTierCompatible {
+    ExternalTierCompatible {
+        endpoint: gdrive.folder_id.clone(),
+        access_key: String::new(),
+        secret_key: gdrive.creds.clone(),
+        bucket: gdrive.shared_drive_id.clone(),
+        prefix: gdrive.prefix.clone(),
+        region: String::new(),
+    }
+}
+
 fn to_external_tier_config(name: &str, tier: &TierConfig) -> io::Result<ExternalTierConfig> {
     let mut out = ExternalTierConfig {
         version: if tier.version.is_empty() {
@@ -2863,6 +2935,14 @@ fn to_external_tier_config(name: &str, tier: &TierConfig) -> io::Result<External
                 region: gcs.region.clone(),
                 storage_class: gcs.storage_class.clone(),
             });
+        }
+        TierType::GDrive => {
+            let gdrive = tier
+                .gdrive
+                .as_ref()
+                .ok_or_else(|| io::Error::other("tier config missing gdrive backend payload"))?;
+            out.tier_type = EXTERNAL_TIER_TYPE_GDRIVE;
+            out.compatible_backend = Some(external_tier_compatible_from_gdrive(gdrive));
         }
         TierType::MinIO => {
             let backend = tier
@@ -3022,6 +3102,7 @@ fn from_external_tier_config(name: String, ext: ExternalTierConfig) -> io::Resul
             EXTERNAL_TIER_TYPE_AZURE => TierType::Azure,
             EXTERNAL_TIER_TYPE_GCS => TierType::GCS,
             EXTERNAL_TIER_TYPE_MINIO => TierType::MinIO,
+            EXTERNAL_TIER_TYPE_GDRIVE => TierType::GDrive,
             _ => TierType::Unsupported,
         })
     };
@@ -3119,6 +3200,21 @@ fn from_external_tier_config(name: String, ext: ExternalTierConfig) -> io::Resul
                 prefix: gcs.prefix.clone(),
                 region: gcs.region.clone(),
                 storage_class: gcs.storage_class.clone(),
+            });
+        }
+        TierType::GDrive => {
+            let m = ext.compatible_backend.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("tier config '{}' missing gdrive backend payload", cfg.name),
+                )
+            })?;
+            cfg.gdrive = Some(crate::services::tier::tier_config::TierGDrive {
+                name: cfg.name.clone(),
+                creds: m.secret_key.clone(),
+                shared_drive_id: m.bucket.clone(),
+                folder_id: m.endpoint.clone(),
+                prefix: m.prefix.clone(),
             });
         }
         TierType::MinIO => {
@@ -3541,6 +3637,23 @@ impl TierConfigMgr {
                             .map_err(|_| tier_invalid_config("GCS credentials must be UTF-8 service account JSON"))?;
                         validate_gcs_credentials_json(credentials)?;
                         gcs.creds = credentials.to_string();
+                    }
+                }
+            }
+            TierType::GDrive => {
+                if let Some(gdrive) = tier_config.gdrive.as_mut() {
+                    if tier_creds_request_aws_role(&creds) {
+                        return Err(reject_unsupported_aws_role());
+                    }
+                    if !creds.access_key.is_empty() || !creds.secret_key.is_empty() {
+                        return Err(tier_invalid_config(
+                            "Static access and secret keys cannot be used with a Google Drive tier",
+                        ));
+                    }
+                    if !creds.creds_json.is_empty() {
+                        let credentials = std::str::from_utf8(&creds.creds_json)
+                            .map_err(|_| tier_invalid_config("Google Drive credentials must be UTF-8 service account JSON"))?;
+                        gdrive.creds = credentials.to_string();
                     }
                 }
             }
@@ -8665,6 +8778,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_gdrive_add_edit_and_persist_use_the_backend_probe() {
+        const CREDS: &str = r#"{"type":"service_account","client_email":"old@project.iam"}"#;
+        const ROTATED: &str = r#"{"type":"service_account","client_email":"new@project.iam"}"#;
+        let mut mgr = empty_mgr();
+        let backend = RecordingWarmBackend::new();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let mut added = build_gdrive_tier("COLD-D", CREDS);
+        added.version.clear();
+
+        TIER_DRIVER_TEST_FACTORY
+            .scope(recording_driver_factory(backend.clone(), observed.clone()), async {
+                mgr.add(added, true).await.expect("a valid Drive tier should be added");
+                mgr.edit(
+                    "COLD-D",
+                    TierCreds {
+                        creds_json: ROTATED.as_bytes().to_vec(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("Drive service account rotation should validate through the backend");
+                let static_keys = mgr
+                    .edit(
+                        "COLD-D",
+                        TierCreds {
+                            access_key: "AK".to_string(),
+                            secret_key: "SK".to_string(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect_err("static keys cannot authenticate a Drive tier");
+                assert!(static_keys.message.contains("Google Drive"), "{}", static_keys.message);
+                let not_a_service_account = mgr
+                    .edit(
+                        "COLD-D",
+                        TierCreds {
+                            creds_json: br#"{"type":"authorized_user"}"#.to_vec(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect_err("rotation must keep requiring a service account");
+                assert_eq!(not_a_service_account.code, ERR_TIER_INVALID_CONFIG.code);
+            })
+            .await;
+
+        let gdrive = mgr.tiers["COLD-D"].gdrive.as_ref().expect("Drive payload should remain");
+        assert_eq!(gdrive.creds, ROTATED, "failed edits must not replace the stored credentials");
+        assert_eq!(gdrive.shared_drive_id, "0Ashared");
+        let seen = lock_unpoisoned(&observed);
+        assert_eq!(seen.len(), 2, "add and the successful edit each build and probe a backend");
+        assert_eq!(seen[1].gdrive.as_ref().expect("observed payload").creds, ROTATED);
+        drop(seen);
+
+        let blob = encode_external_tiering_config_blob(&mgr).expect("the edited Drive tier should persist");
+        let reloaded = decode_external_tiering_config_blob(&blob).expect("the persisted Drive tier should reload");
+        assert_eq!(reloaded.tiers["COLD-D"].gdrive.as_ref().expect("reloaded payload").creds, ROTATED);
+    }
+
+    #[tokio::test]
     async fn test_gcs_madmin_add_wire_normalizes_url_safe_credentials_to_raw_v2_storage() {
         const INITIAL_JSON: &str = r#"{"type":"service_account","project_id":"tier-௿"}"#;
         const INITIAL_MINIO_URL_BASE64: &str = "eyJ0eXBlIjoic2VydmljZV9hY2NvdW50IiwicHJvamVjdF9pZCI6InRpZXIt4K-_In0=";
@@ -9201,6 +9375,123 @@ mod tests {
         assert_eq!(az.secret_key, "account-key");
         assert_eq!(az.sp_auth.tenant_id, "tenant");
         assert_eq!(az.sp_auth.client_secret, "secret");
+    }
+
+    fn build_gdrive_tier(name: &str, creds: &str) -> TierConfig {
+        TierConfig {
+            version: "v1".to_string(),
+            tier_type: TierType::GDrive,
+            name: name.to_string(),
+            gdrive: Some(crate::services::tier::tier_config::TierGDrive {
+                name: name.to_string(),
+                creds: creds.to_string(),
+                shared_drive_id: "0Ashared".to_string(),
+                folder_id: "1folder".to_string(),
+                prefix: "cold/".to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_external_blob_gdrive_round_trips_on_the_existing_wire_layout() {
+        const CREDS: &str = r#"{"type":"service_account","private_key":"gdrive-key-bytes"}"#;
+        let mut mgr = empty_mgr();
+        mgr.tiers.insert("COLD-D".to_string(), build_gdrive_tier("COLD-D", CREDS));
+
+        let bytes = encode_external_tiering_config_blob(&mgr).expect("a Drive tier should persist");
+        let external: ExternalTierConfigMgr = rmp_serde::from_slice(&bytes[4..]).expect("external payload should decode");
+        let ext = &external.tiers["COLD-D"];
+        assert_eq!(ext.tier_type, EXTERNAL_TIER_TYPE_GDRIVE);
+        assert!(ext.gcs.is_none() && ext.s3.is_none() && ext.azure.is_none());
+        assert!(ext.tier_type_hint.is_none(), "the type code alone identifies a Drive tier");
+
+        let decoded = decode_external_tiering_config_blob(&bytes).expect("a persisted Drive tier should load");
+        let tier = &decoded.tiers["COLD-D"];
+        assert_eq!(tier.tier_type, TierType::GDrive);
+        let gdrive = tier.gdrive.as_ref().expect("Drive payload survives the round trip");
+        assert_eq!(gdrive.creds, CREDS);
+        assert_eq!(gdrive.shared_drive_id, "0Ashared");
+        assert_eq!(gdrive.folder_id, "1folder");
+        assert_eq!(gdrive.prefix, "cold/");
+        assert_eq!(gdrive.name, "COLD-D");
+    }
+
+    #[test]
+    fn test_external_blob_gdrive_without_payload_is_rejected() {
+        let mut mgr = empty_mgr();
+        mgr.tiers.insert(
+            "COLD-D".to_string(),
+            TierConfig {
+                tier_type: TierType::GDrive,
+                name: "COLD-D".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            encode_external_tiering_config_blob(&mgr).is_err(),
+            "a Drive tier with no payload must not be persisted as an empty tier"
+        );
+    }
+
+    #[test]
+    fn gdrive_backend_identity_ignores_credentials_but_tracks_the_destination() {
+        let base = build_gdrive_tier("COLD-D", r#"{"type":"service_account","private_key":"a"}"#);
+        let rotated = build_gdrive_tier("COLD-D", r#"{"type":"service_account","private_key":"b"}"#);
+        let mut other_folder = build_gdrive_tier("COLD-D", "{}");
+        other_folder.gdrive.as_mut().expect("payload").folder_id = "1other".to_string();
+        let mut other_prefix = build_gdrive_tier("COLD-D", "{}");
+        other_prefix.gdrive.as_mut().expect("payload").prefix = "warm".to_string();
+        let mut trailing_slash = build_gdrive_tier("COLD-D", "{}");
+        trailing_slash.gdrive.as_mut().expect("payload").prefix = "cold".to_string();
+
+        let identity = |tier: &TierConfig| tier_backend_identity(tier).expect("Drive identity should encode");
+        assert_eq!(identity(&base), identity(&rotated), "credential rotation must keep the destination");
+        assert_eq!(identity(&base), identity(&trailing_slash), "a single trailing slash is not significant");
+        assert_ne!(identity(&base), identity(&other_folder));
+        assert_ne!(identity(&base), identity(&other_prefix));
+        assert_ne!(
+            tier_config_fingerprint("COLD-D", &base).expect("fingerprint"),
+            tier_config_fingerprint("COLD-D", &rotated).expect("fingerprint"),
+            "credential rotation must still replace the driver"
+        );
+        assert!(tier_exact_get_delete(&base), "Drive file IDs are exact versions");
+    }
+
+    #[test]
+    fn gdrive_config_validation_requires_a_service_account_and_a_shared_drive() {
+        let valid = build_gdrive_tier("COLD-D", r#"{"type":"service_account"}"#);
+        validate_tier_config_credentials(&valid).expect("a complete Drive tier should validate");
+
+        type Mutation = fn(&mut crate::services::tier::tier_config::TierGDrive);
+        let cases: [(&str, Mutation); 7] = [
+            ("empty credentials", |c| c.creds.clear()),
+            ("redacted credentials", |c| c.creds = TIER_CREDENTIAL_REDACTED.to_string()),
+            ("non-JSON credentials", |c| c.creds = "not json".to_string()),
+            ("non-service-account credentials", |c| {
+                c.creds = r#"{"type":"authorized_user"}"#.to_string()
+            }),
+            ("missing Shared Drive", |c| c.shared_drive_id.clear()),
+            ("malformed Shared Drive", |c| c.shared_drive_id = "a/b".to_string()),
+            ("malformed folder", |c| c.folder_id = "x y".to_string()),
+        ];
+        for (label, mutate) in cases {
+            let mut tier = build_gdrive_tier("COLD-D", r#"{"type":"service_account"}"#);
+            mutate(tier.gdrive.as_mut().expect("payload"));
+            assert!(validate_tier_config_credentials(&tier).is_err(), "{label} must be rejected");
+        }
+    }
+
+    #[test]
+    fn gdrive_add_name_normalization_matches_s3_and_gcs() {
+        let mut tier = build_gdrive_tier("", r#"{"type":"service_account"}"#);
+        tier.gdrive.as_mut().expect("payload").name = "COLD-D".to_string();
+        normalize_s3_gcs_add_tier_name(&mut tier).expect("nested name should normalize");
+        assert_eq!(tier.name, "COLD-D");
+
+        let mut conflicting = build_gdrive_tier("COLD-A", r#"{"type":"service_account"}"#);
+        conflicting.gdrive.as_mut().expect("payload").name = "COLD-B".to_string();
+        assert!(normalize_s3_gcs_add_tier_name(&mut conflicting).is_err());
     }
 
     #[test]

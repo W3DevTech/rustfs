@@ -34,7 +34,7 @@ use super::storage_api::test::{
     StorageObjectOptions as ObjectOptions, StoragePutObjReader as PutObjReader, install_all_v6_fleet_capability_proof,
 };
 use super::{multipart_usecase::DefaultMultipartUsecase, object_usecase::DefaultObjectUsecase};
-use crate::app::bucket_usecase::DefaultBucketUsecase;
+use crate::app::bucket_usecase::{DefaultBucketUsecase, TIER_TTL_RULE_ID, TierTtlRuleOutcome};
 use crate::app::runtime_sources::current_tier_config_handle;
 use bytes::Bytes;
 use futures::FutureExt;
@@ -44,7 +44,7 @@ use rustfs_config::{ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE, ENV_TEST_FORCE_IMMEDIAT
 use rustfs_object_capacity::capacity_manager::{HybridStrategyConfig, create_isolated_manager};
 use rustfs_utils::http::{AMZ_BUCKET_REPLICATION_STATUS, SUFFIX_FORCE_DELETE, insert_header};
 use rustfs_utils::path::encode_dir_object;
-use s3s::{S3Request, dto::*};
+use s3s::{S3ErrorCode, S3Request, dto::*};
 use serial_test::serial;
 use std::{
     convert::Infallible,
@@ -3632,4 +3632,99 @@ async fn nonexistent_bucket_fails_before_versioning_lookup_on_get_head_delete() 
         lookups, 0,
         "requests naming a nonexistent bucket must fail before any bucket versioning lookup; got {lookups}"
     );
+}
+
+async fn bucket_lifecycle_rules(usecase: &DefaultBucketUsecase, bucket: &str) -> Vec<LifecycleRule> {
+    usecase
+        .execute_get_bucket_lifecycle_configuration(build_request(
+            GetBucketLifecycleConfigurationInput::builder()
+                .bucket(bucket.to_string())
+                .build()
+                .expect("get lifecycle request should build"),
+            Method::GET,
+        ))
+        .await
+        .expect("the bucket lifecycle configuration should be readable")
+        .output
+        .rules
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[serial]
+#[ignore = "global-state ILM integration test: runs serialized in the CI ILM Integration (serial) lane, see ci.yml test-ilm-integration-serial and rustfs/backlog#1148 (ilm-1)"]
+async fn ensure_tier_ttl_rule_installs_updates_and_refuses_conflicts_through_the_usecase() {
+    let (_disk_paths, ecstore) = setup_test_env().await;
+    let usecase = DefaultBucketUsecase::from_global();
+    let tier_name = format!("COLDTIER{}", &Uuid::new_v4().simple().to_string()[..8]).to_uppercase();
+    let _backend = register_mock_tier(&tier_name).await;
+
+    let bucket = format!("test-ttl-rule-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    create_test_bucket(&ecstore, bucket.as_str()).await;
+
+    assert_eq!(
+        usecase
+            .execute_ensure_tier_ttl_rule(&bucket, &tier_name, 90)
+            .await
+            .expect("the TTL rule should install into a bucket without a lifecycle configuration"),
+        TierTtlRuleOutcome::Applied
+    );
+    let rules = bucket_lifecycle_rules(&usecase, &bucket).await;
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id.as_deref(), Some(TIER_TTL_RULE_ID));
+    let transition = &rules[0].transitions.as_ref().expect("the rule transitions current versions")[0];
+    assert_eq!(transition.days, Some(90));
+    assert_eq!(
+        transition.storage_class.as_ref().map(TransitionStorageClass::as_str),
+        Some(tier_name.as_str())
+    );
+
+    assert_eq!(
+        usecase
+            .execute_ensure_tier_ttl_rule(&bucket, &tier_name, 90)
+            .await
+            .expect("repeating the same request must succeed"),
+        TierTtlRuleOutcome::Unchanged
+    );
+    assert_eq!(
+        usecase
+            .execute_ensure_tier_ttl_rule(&bucket, &tier_name, 30)
+            .await
+            .expect("a different day count updates the rule"),
+        TierTtlRuleOutcome::Applied
+    );
+    let rules = bucket_lifecycle_rules(&usecase, &bucket).await;
+    assert_eq!(rules.len(), 1, "the rule is updated in place, never duplicated");
+    assert_eq!(rules[0].transitions.as_ref().expect("transitions")[0].days, Some(30));
+
+    let err = usecase
+        .execute_ensure_tier_ttl_rule(&bucket, "UNKNOWN-TIER", 30)
+        .await
+        .expect_err("a tier the cluster does not know must be refused by the lifecycle validator");
+    assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+    assert_eq!(
+        bucket_lifecycle_rules(&usecase, &bucket).await[0]
+            .transitions
+            .as_ref()
+            .expect("transitions")[0]
+            .storage_class
+            .as_ref()
+            .map(TransitionStorageClass::as_str),
+        Some(tier_name.as_str()),
+        "a refused request must leave the stored rule untouched"
+    );
+
+    let conflicted = format!("test-ttl-conflict-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    create_test_bucket(&ecstore, conflicted.as_str()).await;
+    set_bucket_lifecycle_transition_with_tier(conflicted.as_str(), &tier_name)
+        .await
+        .expect("a pre-existing transition rule should install");
+    let err = usecase
+        .execute_ensure_tier_ttl_rule(&conflicted, &tier_name, 90)
+        .await
+        .expect_err("an overlapping enabled transition rule must be refused");
+    assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+    let rules = bucket_lifecycle_rules(&usecase, &conflicted).await;
+    assert_eq!(rules.len(), 1, "the conflicting configuration must be left as it was");
+    assert_eq!(rules[0].id.as_deref(), Some("test-rule"));
 }

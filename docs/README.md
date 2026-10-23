@@ -16,6 +16,7 @@ see [PUT cleanup isolation](operations/put-cleanup-isolation.md).
 - [External certificate issuance and TLS rotation](operations/tls-certificate-rotation.md) — publication, native reload, trust separation and failure handling.
 
 - [Architecture guard troubleshooting](operations/architecture-guard-troubleshooting.md) — diagnose repository guard failures.
+- [Google Drive tier operations](operations/gdrive-backup.md) — Shared Drive setup, fleet readiness, the 90-day TTL rule, credential rotation, limits, and recovery.
 - [Logging governance](operations/logging-governance.md) — broad event audits, migrations, and guardrail changes.
 
 - [Multipart upload memory diagnosis](operations/multipart-memory.md) — allocator attribution, Docker reproduction and sustained upload checks.

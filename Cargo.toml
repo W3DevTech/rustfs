@@ -16,6 +16,7 @@
 members = [
     "rustfs", # Core file system implementation
     "crates/audit", # Audit target management system with multi-target fan-out
+    "crates/backup", # Google Drive backup (status records, reconciler, uploader)
     "crates/checksums", # client checksums
     "crates/common", # Shared utilities and data structures
     "crates/data-usage", # Shared data usage models and algorithms
@@ -26,6 +27,7 @@ members = [
     "crates/ecstore", # Erasure coding storage implementation
     "crates/e2e_test", # End-to-end test suite
     "crates/filemeta", # File metadata management
+    "crates/gdrive-client", # Google Drive API client (leaf; service-account auth, resumable upload)
     "crates/heal", # Erasure set and object healing
     "crates/heal-contracts", # Heal request/response channel contracts
     "crates/iam", # Identity and Access Management
@@ -96,6 +98,7 @@ rustfs-heal = { path = "crates/heal", version = "1.0.2" }
 rustfs-heal-contracts = { path = "crates/heal-contracts", version = "1.0.2" }
 rustfs-scanner-metrics = { path = "crates/scanner-metrics", version = "1.0.2" }
 rustfs-audit = { path = "crates/audit", version = "1.0.2" }
+rustfs-backup = { path = "crates/backup", version = "1.0.2" }
 rustfs-checksums = { path = "crates/checksums", version = "1.0.2" }
 rustfs-common = { path = "crates/common", version = "1.0.2" }
 rustfs-data-usage = { path = "crates/data-usage", version = "1.0.2" }
@@ -105,6 +108,7 @@ rustfs-credentials = { path = "crates/credentials", version = "1.0.2" }
 rustfs-crypto = { path = "crates/crypto", version = "1.0.2" }
 rustfs-ecstore = { path = "crates/ecstore", version = "1.0.2" }
 rustfs-filemeta = { path = "crates/filemeta", version = "1.0.2" }
+rustfs-gdrive-client = { path = "crates/gdrive-client", version = "1.0.2" }
 rustfs-iam = { path = "crates/iam", version = "1.0.2" }
 rustfs-keystone = { path = "crates/keystone", version = "1.0.2" }
 rustfs-license = { path = "crates/license", version = "1.0.2" }
