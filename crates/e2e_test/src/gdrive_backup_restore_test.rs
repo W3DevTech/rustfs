@@ -96,8 +96,9 @@ fn fixtures() -> Vec<Fixture> {
     ]
 }
 
-/// A service-account key with a freshly generated RSA key. The server signs its bearer token with it.
-fn service_account_json() -> String {
+/// A service-account key with a freshly generated RSA key. The server signs a JWT-bearer assertion with it
+/// and exchanges it at `drive`'s token endpoint, so the key must name that endpoint and not Google's.
+fn service_account_json(drive: &FakeDrive) -> String {
     let key = KeyPair::generate_for(&PKCS_RSA_SHA256).expect("generate an RSA key pair");
     json!({
         "type": "service_account",
@@ -106,7 +107,7 @@ fn service_account_json() -> String {
         "private_key": key.serialize_pem(),
         "client_email": "backup@rustfs-e2e.iam.gserviceaccount.com",
         "client_id": "1",
-        "token_uri": "https://oauth2.googleapis.com/token",
+        "token_uri": drive.token_uri(),
     })
     .to_string()
 }
@@ -247,7 +248,7 @@ fn count(status: &Value, field: &str) -> u64 {
 async fn backup_wipe_restore_preserves_bytes_and_metadata() -> TestResult {
     init_logging();
     let drive = start_drive().await?;
-    let creds = service_account_json();
+    let creds = service_account_json(&drive);
     let mut env = RustFSTestEnvironment::new().await?;
     let mut vars = drive_env(&drive, &creds);
     vars.push(("RUSTFS_BACKUP_GDRIVE_ENABLE".to_string(), "on".to_string()));
@@ -413,7 +414,7 @@ async fn transition_to_drive(env: &RustFSTestEnvironment, client: &Client, key: 
 async fn ilm_transition_to_drive_keeps_the_object_readable_through_drive() -> TestResult {
     init_logging();
     let drive = start_drive().await?;
-    let creds = service_account_json();
+    let creds = service_account_json(&drive);
     let mut env = RustFSTestEnvironment::new().await?;
     start_server(&mut env, &tier_env(&drive, &creds)).await?;
     let client = env.create_s3_client();
@@ -469,7 +470,7 @@ async fn a_transitioned_object_is_restored_from_its_tier_file() -> TestResult {
     const TARGET_BUCKET: &str = "gdrive-restore-target-e2e";
     init_logging();
     let drive = start_drive().await?;
-    let creds = service_account_json();
+    let creds = service_account_json(&drive);
     let mut env = RustFSTestEnvironment::new().await?;
     let mut vars = tier_env(&drive, &creds);
     vars.push(("RUSTFS_BACKUP_GDRIVE_ENABLE".to_string(), "on".to_string()));
